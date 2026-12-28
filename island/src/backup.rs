@@ -349,7 +349,7 @@ fn pick(save: bool) -> Option<PathBuf> {
             let which = if save { &FileSaveDialog } else { &FileOpenDialog };
             let dialog: IFileDialog = CoCreateInstance(which, None, CLSCTX_INPROC_SERVER)?;
             dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM)?;
-            dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("goat"), pszSpec: if save { w!("*.goat") } else { w!("*.goat;*.pixelperch") } }])?;
+            dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("goat"), pszSpec: if save { w!("*.goat") } else { w!("*.goat;*.*") } }])?;
             dialog.SetDefaultExtension(w!("goat"))?;
             if save {
                 let t = windows::Win32::System::SystemInformation::GetLocalTime();

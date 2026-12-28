@@ -751,9 +751,7 @@ impl Win {
                 self.view.scroll = 0.0;
             }
             Hit::NotesBack => self.view.close_notes(),
-            Hit::Project => shell_open(crate::update::PAGE),
-            Hit::Support => shell_open(crate::update::SPONSOR),
-            Hit::Channel => shell_open(crate::update::CHANNEL),
+            Hit::Project | Hit::Support | Hit::Channel => self.view.close_notes(),
             Hit::CheckUpdate => crate::update::check_now(),
             Hit::InstallUpdate => crate::update::ask_install(),
             Hit::Slider(i, track) => {
@@ -945,7 +943,7 @@ impl View {
             self.draw_nav(p, r, page, i == self.page);
             hits.push((r, Hit::Nav(i)));
         }
-        if let Some(r) = support_spot(h, self.pages.len()) {
+        if !crate::is_goat_island() && let Some(r) = support_spot(h, self.pages.len()) {
             self.draw_support(p, r);
             hits.push((r, Hit::Support));
         }

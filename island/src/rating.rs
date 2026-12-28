@@ -1,4 +1,4 @@
-//! Asks once whether the person likes PixelPerch, after the island has been
+//! Asks once whether the person likes goat, after the island has been
 //! opened on seven different days: the copy from the Microsoft Store for a
 //! rating there, the one from GitHub for a star. Whatever the answer is, it
 //! never asks again.
@@ -10,13 +10,13 @@ use serde::{Deserialize, Serialize};
 use crate::config::data_dir;
 use crate::kept;
 use crate::log;
-use crate::store::STORE;
 
-/// Where a click on the question goes: PixelPerch's own rating window in the
-/// Store app, or its page on GitHub, which has the star.
-pub const PAGE: &str = if STORE { "ms-windows-store://review/?ProductId=9P2959VB9726" } else { "https://github.com/Rover1218/PixelPerch" };
 /// Days with the island opened before it asks.
 const DAYS: u32 = 7;
+
+pub fn should_prompt(store: bool, integrated: bool) -> bool {
+    store && !integrated
+}
 
 /// What is kept: a count, no times and nothing about what was done.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -94,14 +94,13 @@ mod tests {
 
     #[test]
     fn it_does_not_ask_when_that_cannot_be_written_down() {
-        let nowhere = std::env::temp_dir().join("pixelperch-no-such-folder").join("rating.json");
+        let nowhere = std::env::temp_dir().join("goat-no-such-folder").join("rating.json");
         let mut r = Rating::at(nowhere);
         assert!((100..140).all(|d| !r.used_on(d)));
     }
 
     #[test]
-    fn each_copy_asks_where_it_came_from() {
-        assert_eq!(PAGE.starts_with("ms-windows-store://review/"), STORE);
-        assert_eq!(PAGE.starts_with("https://github.com/"), !STORE);
+    fn portable_build_does_not_prompt_for_a_store_review() {
+        assert!(!should_prompt(false, true));
     }
 }

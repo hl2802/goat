@@ -20,19 +20,10 @@ use crate::store::STORE;
 use crate::window::tray::TrayCommand;
 use offer::{Found, Offer};
 
-pub const PAGE: &str = "https://github.com/Rover1218/PixelPerch";
-/// The videos about PixelPerch.
-pub const CHANNEL: &str = "https://www.youtube.com/@Rover_Op";
-/// Where people can support the project with a coffee or a monthly amount.
-pub const SPONSOR: &str = "https://github.com/sponsors/Rover1218";
-/// Where the newest release keeps its files. Set while building to try
-/// updates without GitHub.
-const FEED: &str = match option_env!("PIXELPERCH_FEED") {
-    Some(f) => f,
-    None => "https://github.com/Rover1218/PixelPerch/releases/latest/download/",
-};
+// This portable build has no release feed.
+const FEED: Option<&str> = None;
 /// Each kind of PC fetches its own; x64's names are the ones there always were.
-const SETUP: &str = if cfg!(target_arch = "aarch64") { "PixelPerch-Setup-arm64.exe" } else { "PixelPerch-Setup.exe" };
+const SETUP: &str = if cfg!(target_arch = "aarch64") { "goat-Setup-arm64.exe" } else { "goat-Setup.exe" };
 const OFFER: &str = if cfg!(target_arch = "aarch64") { "update-arm64.json" } else { "update.json" };
 const EVERY: Duration = Duration::from_secs(60 * 60);
 /// After signing in, the network takes a moment.
@@ -64,7 +55,7 @@ fn folder() -> PathBuf {
 pub fn sync(by_itself: bool, tx: &EventSender) {
     // The Store's copy needs it too, to start again after a restore.
     TO_APP.set(Some(tx.clone()));
-    if STORE || crate::is_goat_island() {
+    if STORE || FEED.is_none() {
         return;
     }
     THREAD.with_borrow_mut(|t| {
@@ -154,8 +145,9 @@ fn fetched(offer: &Offer) -> Option<Vec<u8>> {
 
 /// Looks at the newest release, and fetches its setup if it is newer.
 fn look(ready: &Option<Offer>) -> Result<Status, String> {
+    let feed = FEED.ok_or("No release feed configured")?;
     let net = Net::new().map_err(|e| e.to_string())?;
-    let json = net.json(&format!("{FEED}{OFFER}")).map_err(|e| e.to_string())?.ok_or("no release to be found")?;
+    let json = net.json(&format!("{feed}{OFFER}")).map_err(|e| e.to_string())?.ok_or("no release to be found")?;
     let offer = match offer::read(json, offer::current()) {
         Found::Latest => return Ok(Status::Latest),
         Found::Refused => return Err("the release isn't signed by the project".into()),
@@ -164,7 +156,7 @@ fn look(ready: &Option<Offer>) -> Result<Status, String> {
     if ready.as_ref() == Some(&offer) && fetched(&offer).is_some() {
         return Ok(Status::Ready(offer));
     }
-    let file = net.bytes(&format!("{FEED}{SETUP}")).map_err(|e| e.to_string())?.ok_or("the release has no setup")?;
+    let file = net.bytes(&format!("{feed}{SETUP}")).map_err(|e| e.to_string())?.ok_or("the release has no setup")?;
     if !offer.matches(&file) {
         return Err("the setup isn't the one the release speaks of".into());
     }
@@ -207,7 +199,7 @@ fn how_it_went(from: &str) -> Finished {
 
 /// At the start: tidies up after an update; None: there was none.
 pub fn finish() -> Option<Finished> {
-    if STORE {
+    if STORE || FEED.is_none() {
         return None;
     }
     if let Some(app) = data_dir().parent() {

@@ -12,6 +12,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS};
 
+const UPDATES_ENABLED: bool = false;
+
 /// What came of looking for a new version.
 pub enum Answer {
     Newest(Release),
@@ -45,15 +47,15 @@ pub fn clean_beside(exe: &Path) {
 }
 
 /// GitHub shows a private repository only to those who have signed in, and `gh` has, if it is there.
-/// Smooth itself never sees a password or a token.
+/// goat itself never sees a password or a token.
 fn gh(args: &[&str]) -> Option<Vec<u8>> {
     let out = Command::new("gh").arg("api").args(args).stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).output().ok()?;
     out.status.success().then_some(out.stdout)
 }
 
 pub fn look(link: &Link) {
-    // Upstream releases would replace the combined executable with Smooth.
-    if goat_core::APP != "Smooth" {
+    // Upstream releases would replace the combined executable with a different program.
+    if !UPDATES_ENABLED {
         return link.send(Msg::Release(Answer::Nothing));
     }
     let link = link.clone();
@@ -72,8 +74,8 @@ pub fn look(link: &Link) {
 
 /// Fetch it and put it in place. When that has worked, this program only has to end.
 pub fn fetch(link: &Link, r: Release, trial: bool) {
-    // Upstream releases would replace the combined executable with Smooth.
-    if goat_core::APP != "Smooth" {
+    // Upstream releases would replace the combined executable with a different program.
+    if !UPDATES_ENABLED {
         return link.send(Msg::Release(Answer::Nothing));
     }
     let link = link.clone();
@@ -167,15 +169,15 @@ mod tests {
     use super::*;
     #[test]
     fn names_of_the_files() {
-        let exe = Path::new(r"C:\Some.folder\smooth.exe");
-        assert_eq!(new(exe), Path::new(r"C:\Some.folder\smooth.new.exe"));
+        let exe = Path::new(r"C:\Some.folder\goat.exe");
+        assert_eq!(new(exe), Path::new(r"C:\Some.folder\goat.new.exe"));
         assert_eq!(old(exe).with_extension("").with_extension("exe"), exe);
     }
     /// Two updates in a row: the second one waits for the watch of the first to end.
     #[test]
     fn waits_for_a_file_in_use() {
         use std::os::windows::fs::OpenOptionsExt;
-        let old = std::env::temp_dir().join(format!("smooth-room-{}.exe", std::process::id()));
+        let old = std::env::temp_dir().join(format!("goat-room-{}.exe", std::process::id()));
         std::fs::write(&old, "the one before").unwrap();
         let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&old).unwrap();
         make_room(&old, Duration::from_millis(100));
@@ -191,9 +193,9 @@ mod tests {
     /// Something that is not the program must leave the running one alone.
     #[test]
     fn a_wrong_file_changes_nothing() {
-        let dir = std::env::temp_dir().join(format!("smooth-update-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("goat-update-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("smooth.exe");
+        let exe = dir.join("goat.exe");
         std::fs::write(&exe, "the old one").unwrap();
         let r = Release { version: release::Version(9, 9, 9), notes: vec![], url: String::new(), api: String::new(), size: 0, sum: String::new(), page: String::new() };
         assert!(replace(&exe, b"not a program", &r, false).is_err());

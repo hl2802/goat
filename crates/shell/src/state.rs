@@ -228,7 +228,6 @@ pub enum Act {
     Claude(Claude),
     /// Ask for a new version now.
     IslandSettings,
-    LookForUpdate,
     Update,
     ColorPicker,
     Quit,

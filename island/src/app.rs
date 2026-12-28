@@ -1659,7 +1659,7 @@ impl App {
             self.dwell = HoverDwell::default();
         }
         self.rest_later();
-        if self.rating.used_on(Day::today().number()) {
+        if rating::should_prompt(crate::store::STORE, crate::is_goat_island()) && self.rating.used_on(Day::today().number()) {
             self.waiting.push(PopupKind::Rate);
         }
     }
@@ -2897,7 +2897,7 @@ impl App {
                     match app_of_popup(popup) {
                         // Checked and opened as a shell item, never as a command line.
                         Some((id, name)) => crate::search::running::go_to(id, name),
-                        None => crate::controls::system::open(rating::PAGE),
+                        None => self.open_settings(),
                     }
                     self.waiting.extend(self.popups.clear());
                     unsafe {

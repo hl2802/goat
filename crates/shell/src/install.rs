@@ -173,7 +173,7 @@ fn claude_settings() -> PathBuf {
 }
 /// How the settings of Claude Code were before goat first changed them.
 fn before_us(settings: &Path) -> PathBuf {
-    settings.with_extension("json.before-smooth")
+    settings.with_extension("json.before-goat")
 }
 /// The status line the user had before, which keeps working.
 fn earlier_line() -> PathBuf {
