@@ -130,7 +130,7 @@ fn typed_text() {
 }
 
 fn toml_of(c: &config::Config) -> String {
-    let p = std::env::temp_dir().join(format!("smooth-garbage-{}.toml", std::process::id()));
+    let p = std::env::temp_dir().join(format!("goat-garbage-{}.toml", std::process::id()));
     c.save(&p).unwrap();
     let t = std::fs::read_to_string(&p).unwrap();
     let _ = std::fs::remove_file(p);

@@ -367,6 +367,7 @@ pub struct State {
     pub taskbar_pins: Vec<String>,
     /// The same pins as Windows keeps them.
     pub shortcuts: Vec<goat_core::tasks::Shortcut>,
+    pub logo: std::cell::OnceCell<Rc<Bitmap>>,
     pub icons: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
     pub wanted: RefCell<HashSet<String>>,
 
@@ -458,6 +459,7 @@ impl State {
             order: vec![],
             taskbar_pins: vec![],
             shortcuts: vec![],
+            logo: Default::default(),
             icons: Default::default(),
             wanted: Default::default(),
             track: None,

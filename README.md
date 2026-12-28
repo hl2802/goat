@@ -23,7 +23,7 @@ Chạy bằng tài khoản thông thường. Chế độ --try vẫn dùng cấu
 
 Bản MSVC giới hạn các DLL nhập tĩnh ở System32 và đặt System32 làm thư mục tìm DLL mặc định. Chỉ tải mã từ nguồn tin cậy. So sánh tệp sau khi sao chép bằng Get-FileHash .\out\goat.exe -Algorithm SHA256. Việc so sánh chỉ xác nhận hai bản trùng nhau.
 
-Bản đã thử có SHA-256 BA5237110C99150AE126BE3D406B6F651941DBC4E4E4774C97268D4D75D3F407. Sau khi biên dịch lại, mã băm có thể thay đổi. Hai thư viện được RustSec đánh dấu ngừng bảo trì là chrono 0.4.46 (lịch) và chrono-tz 0.10.4 (kiểm thử). Cần kiểm tra lại Cargo.lock khi cập nhật.
+Hai thư viện được RustSec đánh dấu ngừng bảo trì là chrono 0.4.46 (lịch) và chrono-tz 0.10.4 (kiểm thử). Cần kiểm tra lại Cargo.lock khi cập nhật.
 
 ## Biên dịch
 
@@ -34,11 +34,16 @@ cargo build --locked --profile fast --bin goat
 cargo test --locked --workspace --profile fast
 ```
 
-Bản vừa build nằm ở target\fast\goat.exe. Đóng goat trước khi sao chép bản mới vào out. Các script cài đặt và phát hành trong island dành cho dự án gốc.
+Bản vừa build nằm ở target\fast\goat.exe. Đóng goat trước khi sao chép bản mới vào out.
 
-## Nguồn và giấy phép
+## Thông báo và cập nhật
 
-- [Mã nguồn thanh tác vụ](https://github.com/fursonek/smooth/tree/f8599a83c7216d11eca02cb884f4af203839281f) 0.6.0, GPL-3.0-only. Xem [LICENSE](LICENSE) và [GOAT.md](GOAT.md).
-- [Mã nguồn Island](https://github.com/Rover1218/PixelPerch/tree/d593700863bc7b14939ebeab5210da4be3ade865) 1.4.1, MIT, © 2026 Rover1218. Xem [giấy phép](island/LICENSE) và [tài liệu gốc](island/README.md).
+Bản portable không cài chứng chỉ, không đăng ký gói MSIX và không tải cập nhật từ dự án gốc. Nếu Windows yêu cầu danh tính gói, thẻ thông báo của Island sẽ báo giới hạn này. Dùng lịch sử thông báo Windows bằng Win + N.
 
-Bản tích hợp goat dùng GPL-3.0-only. Giữ thông báo bản quyền và giấy phép của các thành phần khi phân phối. goat dùng chung Cargo.lock, giữ hai phiên bản windows crate tương ứng và tắt tự cập nhật từ hai dự án gốc.
+Tệp sao lưu mới có đuôi \`.goat\`. Khi khôi phục, có thể chọn bản sao lưu cũ. Các biến môi trường tùy chọn của thanh chính là GOAT_HOME, GOAT_SCREEN và GOAT_TEST.
+
+## Giấy phép
+
+goat dùng [GPL-3.0-only](LICENSE). Giữ các thông báo bản quyền MIT trong [Island](island/LICENSE), [compose](crates/compose/LICENSE-MIT), [motion](crates/motion/LICENSE-MIT) và [shapes](crates/shapes/LICENSE-MIT).
+
+Mã nền thanh tác vụ 0.6.0 có mã phiên bản f8599a83c7216d11eca02cb884f4af203839281f. Mã nền Island 1.4.1 của Rover1218 có mã phiên bản d593700863bc7b14939ebeab5210da4be3ade865.

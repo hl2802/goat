@@ -371,7 +371,7 @@ Login codes are forgotten when goat closes, unless you pin one. Notifications ar
 Remember what I copy = Ricorda ciò che copio
 Passwords from password managers are always skipped = Le password dai gestori vengono sempre saltate
 What goes online = Cosa va online
-GitHub is asked for new versions, unless you switch that off. The rest only if you switch it on: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser. = Viene controllato GitHub per nuove versioni, salvo disattivazione. Il resto solo se lo attivi: meteo (Open-Meteo), calendari e contributi GitHub. Le ricerche aprono il browser.
+Optional online features: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser. = Open-Meteo · GitHub · Calendario
 Your data = I tuoi dati
 Open folder = Apri cartella
 Version = Versione

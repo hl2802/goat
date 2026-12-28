@@ -3,7 +3,7 @@
 
 use windows::Win32::Graphics::Direct2D::Common::{D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, ID2D1Bitmap1,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, ID2D1Bitmap1, ID2D1DeviceContext,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
@@ -174,8 +174,18 @@ pub fn save_cut(bytes: &[u8], to: (u32, u32), file: &std::path::Path) -> Result<
 
 /// Uploads premultiplied BGRA pixels as a device-wide D2D bitmap.
 pub(crate) fn upload_pbgra(dev: &RenderDevice, w: u32, h: u32, px: &[u8]) -> Result<ID2D1Bitmap1> {
+    let ctx = unsafe { dev.d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)? };
+    upload(&ctx, w, h, px)
+}
+
+pub(crate) fn goat_logo(ctx: &ID2D1DeviceContext) -> Result<ID2D1Bitmap1> {
+    let (w, h, pixels) = decode_pixels(include_bytes!("../../package/content/Assets/logo.png"), 96)?;
+    upload(ctx, w, h, &pixels)
+}
+
+fn upload(ctx: &ID2D1DeviceContext, w: u32, h: u32, px: &[u8]) -> Result<ID2D1Bitmap1> {
+    assert_eq!(px.len(), w as usize * h as usize * 4);
     unsafe {
-        let ctx = dev.d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
         let props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
             dpiX: 96.0,

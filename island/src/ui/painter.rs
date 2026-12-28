@@ -77,6 +77,7 @@ enum Family {
 /// language): the language's locale picks the glyphs DirectWrite falls back to.
 #[derive(Default)]
 pub struct TextCache {
+    logo: std::cell::OnceCell<ID2D1Bitmap1>,
     formats: RefCell<HashMap<(u32, u16, Family, Align, bool, Lang, bool), IDWriteTextFormat>>,
 }
 
@@ -409,6 +410,18 @@ impl Painter<'_> {
             let r = r.centred_pixels(px.width, px.height, t.m11);
             let _ = p.ctx.DrawBitmap(bmp, Some(&d2d_rect(r)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
         });
+    }
+
+    pub fn goat_logo(&mut self, r: RectF) {
+        if self.cache.logo.get().is_none() {
+            match crate::render::image::goat_logo(&self.ctx) {
+                Ok(bitmap) => { let _ = self.cache.logo.set(bitmap); }
+                Err(e) => return crate::log::debug(&format!("goat logo: {e}")),
+            }
+        }
+        if let Some(bitmap) = self.cache.logo.get().cloned() {
+            self.scaled_image(&bitmap, r);
+        }
     }
 
     /// Draws a bitmap scaled to exactly `r`.

@@ -1,6 +1,6 @@
 [package]
 name = "goat-core"
-description = "Configuration, layout and logic of the Smooth shell, free of OS code"
+description = "Configuration, layout and logic of the goat shell, free of OS code"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

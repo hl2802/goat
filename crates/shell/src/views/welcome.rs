@@ -85,11 +85,12 @@ fn head(ui: &mut Ui, a: &mut Rect, title: &str, sub: &str) {
     ui.text(sub, a.cut_top(24.0), 13.5, 400, ui.c.dim);
     a.cut_top(18.0);
 }
-/// The mark of the app: four drops around a point.
 pub fn mark(ui: &Ui, r: Rect) {
-    let c = ui.c;
-    let (s, gap) = (r.w * 0.46, r.w * 0.08);
-    for (i, col) in [c.accent, c.accent.mix(c.text, 0.55), c.accent.mix(c.text, 0.55), c.accent].into_iter().enumerate() {
-        ui.p.fill(rect(r.x + (i % 2) as f32 * (s + gap), r.y + (i / 2) as f32 * (s + gap), s, s), s * 0.38, col);
-    }
+    use goat_compose::Bitmap;
+    let logo = ui.st.logo.get_or_init(|| {
+        let png = include_bytes!("../../../../island/package/content/Assets/logo.png");
+        let pixels = goat_platform::image::decode(png, 96).expect("embedded goat logo");
+        Bitmap::new(pixels.w, pixels.h, pixels.bgra)
+    });
+    ui.p.image(logo, r, 0.0, 1.0);
 }

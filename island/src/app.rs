@@ -2317,7 +2317,7 @@ impl App {
         unsafe {
             let _ = KillTimer(Some(self.hwnd()), TIMER_GPU);
         }
-        log::debug("graphics device lost; closing Goat to release both surfaces");
+        log::debug("graphics device lost; closing goat to release both surfaces");
         self.quit();
     }
 

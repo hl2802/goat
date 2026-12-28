@@ -1,6 +1,6 @@
 # What to fill in at the Microsoft Store
 
-In Partner Center, on PixelPerch's page, click **Start submission**. The page
+In Partner Center, on goat's page, click **Start submission**. The page
 names are the ones there. Copy the texts as they are.
 
 ## Pricing and availability
@@ -12,9 +12,9 @@ Leave everything as it is. **Base price**: 1.99 USD, paid once.
 - **Category**: Personalization. No subcategory is needed.
 - **Second category**: Productivity
 - **Personal information**: Yes
-- **Privacy policy**: https://github.com/Rover1218/PixelPerch/blob/main/PRIVACY.md
-- **Website**: https://github.com/Rover1218/PixelPerch
-- **Support contact**: https://github.com/Rover1218/PixelPerch/issues
+- **Privacy policy**: README.md
+- **Website**: README.md
+- **Support contact**: README.md
 - **Product declarations**: untick "Windows can include this product's data in
   automatic backups to OneDrive". The clipboard history belongs on the PC only.
   Leave the others as they are.
@@ -33,7 +33,7 @@ It is an app, not a game. Answer truthfully; these are the facts:
 
 ## Packages
 
-Upload `dist\PixelPerch-Store-<version>.msix`. Device family: only Windows 10/11
+Upload `dist\goat-Store-<version>.msix`. Device family: only Windows 10/11
 Desktop (Microsoft's name for it). `MinVersion` in `AppxManifest.xml` says from
 which Windows on: since 1.4.0 that is Windows 10, version 2004 (build 19041), the
 oldest one the app runs on. Up to 1.3.0 it was Windows 11.
@@ -46,10 +46,10 @@ made for ARM is on GitHub.
 ### Description
 
 ```text
-PixelPerch puts a small pill at the top of your screen. Point at it, and it opens into an island with the things you use all day. Move away, and it is small again.
+goat puts a small pill at the top of your screen. Point at it, and it opens into an island with the things you use all day. Move away, and it is small again.
 
 FREE ON GITHUB, PAID HERE
-PixelPerch is open source, and the same app is free on GitHub. Buying it here supports its development and gives you automatic updates from the Store. If you already got it here for free, thank you for being early.
+goat is open source, and the same app is free on GitHub. Buying it here supports its development and gives you automatic updates from the Store. If you already got it here for free, thank you for being early.
 
 WHAT IS IN THE ISLAND
 • Music: whatever plays on your PC, with a seek bar, volume and, if you like, synced lyrics, on the closed island too
@@ -66,7 +66,7 @@ WHAT IS IN THE ISLAND
 Every tab can be switched off. Volume, brightness, Caps Lock and new notifications show in the island for a moment.
 
 A DOCK, IF YOU WANT ONE
-PixelPerch also has a glass dock that you can use in place of the Windows taskbar. It is off until you switch it on in Settings, Taskbar. While it is on, the Windows taskbar is hidden; switch the dock off and it is back.
+goat also has a glass dock that you can use in place of the Windows taskbar. It is off until you switch it on in Settings, Taskbar. While it is on, the Windows taskbar is hidden; switch the dock off and it is back.
 
 PREVIEW FILES
 Select a file in File Explorer and press Space to look at it.
@@ -79,7 +79,7 @@ GOOD TO KNOW
 • Windows 10 draws no blur, so the glass is a see-through tint there
 • Converting documents needs Microsoft Office or LibreOffice on the PC; pictures, sound and video need nothing
 • Weather, wallpapers and lyrics need the internet
-• PixelPerch isn't made by or connected with Microsoft
+• goat isn't made by or connected with Microsoft
 ```
 
 ### Short description
@@ -93,7 +93,7 @@ A small pill at the top of your screen that opens into music, search, reminders,
 The newest version's text; at most 1,500 characters.
 
 ```text
-PixelPerch 1.4.1 fixes two security problems that were reported privately, and several bugs. Everyone should update.
+goat 1.4.1 fixes two security problems that were reported privately, and several bugs. Everyone should update.
 
 New
 • What's new in Settings, Data & about: every version's notes, right in the app
@@ -198,7 +198,7 @@ Keyboard: Alt+Space opens search, Ctrl+Print Screen takes a screenshot; both can
 ### Restricted capabilities: runFullTrust
 
 ```text
-PixelPerch is a Win32 desktop app written in Rust and packaged as MSIX, so it needs full trust to run at all. It uses it to draw an always-on-top window at the top of the screen, for global hotkeys, the clipboard history, starting the user's apps from search, volume and brightness, converting files the user picks, and the optional dock with live window previews. It never asks for administrator rights.
+goat is a Win32 desktop app written in Rust and packaged as MSIX, so it needs full trust to run at all. It uses it to draw an always-on-top window at the top of the screen, for global hotkeys, the clipboard history, starting the user's apps from search, volume and brightness, converting files the user picks, and the optional dock with live window previews. It never asks for administrator rights.
 ```
 
 ## Afterwards

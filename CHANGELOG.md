@@ -1,20 +1,20 @@
 # Changes
 
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
-those who use Smooth: what they will notice, in plain words.
+those who use goat: what they will notice, in plain words.
 
 ## 0.6.0
 
 ### New
 
-- Smooth speaks 16 languages: English, Czech, German, Spanish, French, Italian, Hungarian, Polish, Portuguese, Vietnamese, Turkish,
+- goat speaks 16 languages: English, Czech, German, Spanish, French, Italian, Hungarian, Polish, Portuguese, Vietnamese, Turkish,
   Russian, Japanese, Korean, and Chinese in both ways of writing. It follows the language of Windows, or the one you choose under
   Settings → General.
-- "Dentist tomorrow 3pm" works in all of them, and so does a timer. Smooth also understands the languages of the keyboards you have
+- "Dentist tomorrow 3pm" works in all of them, and so does a timer. goat also understands the languages of the keyboards you have
   installed.
 - A button in the corner shows the desktop, and a second click brings your windows back. Turn on "Show desktop" under Settings → Bar →
   Islands. It can be dragged along the bar like the others.
-- Win and Alt+Tab can open Smooth in full-screen games too. They follow what you chose under Settings → Shortcuts.
+- Win and Alt+Tab can open goat in full-screen games too. They follow what you chose under Settings → Shortcuts.
 - Win+N opens the notifications, Win+Ctrl+V the volume of each app, and Ctrl+Esc opens Start.
 - The clipboard list has a button that clears everything you did not keep, and buttons to copy, keep and delete on the chosen row.
 - The limits of Claude can come from the Claude app, without Claude Code. Choose it under Settings → AI limits.
@@ -34,20 +34,20 @@ those who use Smooth: what they will notice, in plain words.
 - Panels leave the disks and the power settings alone until something shows them, so they open faster.
 - Search finds names with more accents without typing them, and knows more kinds of web addresses.
 - Chinese, Japanese and Korean text is drawn inside the field while you compose it.
-- Removing Smooth leaves nothing behind that it added elsewhere.
-- The language no longer depends on your region. With Windows in English, Smooth is in English.
+- Removing goat leaves nothing behind that it added elsewhere.
+- The language no longer depends on your region. With Windows in English, goat is in English.
 
 ### Fixed
 
 - The Start menu of Windows should no longer open together with ours. That happened with games like Counter-Strike 2, on a busy PC, and
   next to PowerToys. If it still does for you, tell us in which game.
 - Start opens only when Win was pressed alone, not after a longer shortcut.
-- The taskbar of Windows hides also when Smooth starts before it. A restart of Explorer is no longer held up, and icons in the background
+- The taskbar of Windows hides also when goat starts before it. A restart of Explorer is no longer held up, and icons in the background
   come back after it.
 - With space reserved for the bar, windows end where it begins again.
 - The bar stays while the menu of an icon in the background is open. Their menus open next to them, and a double click reaches them.
 - Notifications of Windows make their sound again.
-- Smooth joins WPA3 and older WPA networks, and keeps a saved network when joining fails.
+- goat joins WPA3 and older WPA networks, and keeps a saved network when joining fails.
 - The brightness of a laptop screen is right on battery, and quick settings notice the charger and waking up.
 - Previews of windows come back after the graphics driver was reset.
 - A window closed in Alt+Tab no longer leaves a gap, and a last row that is not full stands in the middle.
@@ -96,7 +96,7 @@ More than fifty people made this version. For the languages, thank you @AlexBrin
 - Another tab or another page of the settings changes only what is new, and the rest no longer blinks. Changing a colour or a size no
   longer takes you back to the top of the page.
 - Icons in the notification area are sharp.
-- A picture of the wallpaper stands in for the glass on Windows 10, and the icons there are no longer empty boxes. Smooth is still made
+- A picture of the wallpaper stands in for the glass on Windows 10, and the icons there are no longer empty boxes. goat is still made
   for Windows 11.
 
 ### Fixed
@@ -107,7 +107,7 @@ More than fifty people made this version. For the languages, thank you @AlexBrin
 - The bar comes back over maximized windows that draw their own title bar.
 - Programs that dim the screen or draw on it no longer make the bar go away.
 - Alt+Tab goes to the previous window even when the pointer lies over another one.
-- Turning off the bar on other screens no longer crashes Smooth when the settings are open on one of them.
+- Turning off the bar on other screens no longer crashes goat when the settings are open on one of them.
 - A laptop beside a bigger screen has its brightness back, and a screen that cannot be dimmed no longer dims another one.
 - Events made in other time zones show at the right time. Events on weekdays stay away from the weekend, and those that give their length
   have one.
@@ -128,7 +128,7 @@ Most of this was made by people who joined in since the last version. Thank you 
 - Icons of programs in the background stay in the list. Some of them, Proton VPN for one, were gone after a moment.
 - Windows of programs that run as administrator come back when you click them on the bar.
 - Pins keep the order they have on the Windows taskbar, also when some of the programs are open already.
-- Smooth no longer closes right after its start on some versions of Windows when there are a few notifications.
+- goat no longer closes right after its start on some versions of Windows when there are a few notifications.
 - The bar no longer waits for the Windows taskbar to answer. That could make it hang, most of all on older versions of Windows 11.
 - Events that repeat every month show all their dates, and "the second Tuesday" or "the last working day" are understood.
 
@@ -180,7 +180,7 @@ The first version to download, and the first that can replace itself with the ne
 
 ### New
 
-- Smooth looks for new versions. The pill says when there is one, a click shows what is new, and one more click brings it. If the
+- goat looks for new versions. The pill says when there is one, a click shows what is new, and one more click brings it. If the
   new version does not start, the old one takes its place again.
 - Windows can be moved by dragging their preview out of the bar, also to another screen.
 - The agents of T3 Code can speak up in the pill when they need an answer. It is off until you switch it on under Notifications.

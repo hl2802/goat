@@ -1,4 +1,4 @@
-# Smooth, the film. Times are in seconds; b(n) is the n-th beat of the music (129 to the minute).
+# goat, the film. Times are in seconds; b(n) is the n-th beat of the music (129 to the minute).
 import os
 from stage import *
 
@@ -706,7 +706,7 @@ def main(s, t):
             ),
             ramp(t, b(15), b(15.3)) * (1 - ramp(t, START0 + 0.35, START0 + 0.55)),
         )
-    phrase(s, ['but', 'Smooth.'], t, b(4) + 0.10, b(7.05), 392, 140, each=[b(4) + 0.08, b(4) + 0.20])
+    phrase(s, ['but', 'goat.'], t, b(4) + 0.10, b(7.05), 392, 140, each=[b(4) + 0.08, b(4) + 0.20])
     phrase(
         s,
         ['One', 'pill', 'for', 'whatever', 'matters', 'now.'],
@@ -970,7 +970,7 @@ END = b(60)
 FW = [0]
 fw = None
 MARK = (0.545, 0.51, 1.0)
-TILE = [(0.520, 0.545, 1.0), (0.905, 0.885, 1.0), (0.925, 0.862, 1.0), (0.665, 0.490, 1.0)]
+GOAT_LOGO = os.path.join(ROOT, '..', 'goat.png')
 
 
 def tail(s, t):
@@ -1056,59 +1056,16 @@ def tail(s, t):
         k1 = k1 if t > SPLIT else 0.0
         nm, _ = spring(11, 0.92, 0, 0, 1, t - NAME)
         nm = nm if t > NAME else 0.0
-        w = s.word('Smooth', 168)[1]
+        w = s.word('goat', 168)[1]
         full = 196 + 48 + w
         cx_ = lerp(960, 960 - full / 2 + 98, nm)
         cy_ = lerp(540, 436, nm)
-        a = 90.5
-        g = 15.0
-        bs = []
-        rs = []
-        q_ = clamp(k1, 0, 1.3)
-        for ix, iy in ((0, 0), (1, 0), (0, 1), (1, 1)):
-            sz = lerp(196, a, clamp(k1 * 1.15))
-            x = cx_ + (ix - 0.5) * (a + g) * q_
-            y = cy_ + (iy - 0.5) * (a + g) * q_
-            bs.append((x - sz / 2, y - sz / 2, sz, sz))
-            rs.append(lerp(98, a * 0.38, clamp(k1 * 1.15)))
-        KK = 70 * (1 - ramp(t, SPLIT + 0.03, SPLIT + 0.26))
-        full_ = ramp(t, SPLIT + 0.10, SPLIT + 0.24)
         if t >= SPLIT:
-            s.light(m, cx_, cy_, 360, VIO, 0.42 * ramp(t, SPLIT, SPLIT + 0.3) + 0.6 * pulse(t, SPLIT, 0.03, 0.18))
-            if full_ < 1:
-                s.glass(
-                    m,
-                    bs,
-                    rs,
-                    dict(th, rim=(1, 1, 1, 0.30)),
-                    K=max(KK, 0.02),
-                    lens=40,
-                    bez=30,
-                    shade=1.3 * (1 - full_),
-                    fill=(0.62, 0.58, 1.0, 0.25 + 0.6 * ramp(t, SPLIT - 0.02, SPLIT + 0.14)),
-                    alpha=1.0,
-                )
-            for i in range(4):
-                e = ramp(t, SPLIT + 0.06 + i * 0.03, SPLIT + 0.20 + i * 0.03)
-                h = 1 + 0.09 * pulse(t, NAME - (3 - i) * BT / 4, 0.03, 0.09) * (t < NAME + 0.4)
-                q = bs[i]
-                mm = m @ around(q[0] + q[2] / 2, q[1] + q[3] / 2, S(h))
-                if e > 0:
-                    s.glass(
-                        mm,
-                        [q],
-                        [rs[i]],
-                        dict(top=(0, 0, 0, 0), bottom=(0, 0, 0, 0), rim=(1, 1, 1, 0.42)),
-                        lens=0,
-                        bez=16,
-                        shade=0.9 * e,
-                        fill=(*TILE[i], 1.0),
-                        alpha=e,
-                        sweep=lerp(cx_ - 500, cx_ + 2100, ramp(t, END - 0.12, END + 0.75)),
-                    )
+            side = 196 * k1
+            s.pic(m, GOAT_LOGO, (cx_ - side / 2, cy_ - side / 2, side, side), ramp(t, SPLIT, SPLIT + 0.18))
         if t > NAME:
             x = cx_ + 98 + 48
-            letters = 'Smooth'
+            letters = 'goat'
             xx = x
             f = font(168, 600)
             for i, ch in enumerate(letters):
@@ -1124,7 +1081,7 @@ def tail(s, t):
         )
         u = clamp((t - TAG - BT / 2) / 0.55)
         e = 1 - (1 - u) ** 3
-        s.say(m, 'github.com/fursonek/smooth', 960, 772 + 16 * (1 - e), 50, (0.76, 0.71, 1.0), alpha=min(1, u * 2.2), blur=3 * (1 - e), anchor='m')
+        s.say(m, 'goat', 960, 772 + 16 * (1 - e), 50, (0.76, 0.71, 1.0), alpha=min(1, u * 2.2), blur=3 * (1 - e), anchor='m')
 
 
 # ---- how one becomes the next --------------------------------------------------------------

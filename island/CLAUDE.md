@@ -1,40 +1,6 @@
-# Goat integration
+# goat Island
 
-This copy is a library. Build and test from the workspace root using ../README.md. The Goat shell owns startup, the message loop, Direct3D and shutdown. The overlay attaches in src/lib.rs. The standalone installation and release commands below apply only to upstream PixelPerch.
-
-# PixelPerch: notes for coding agents and contributors
-
-A Dynamic-Island-style notch and a taskbar replacement ("the dock") for
-Windows 11, and since 1.4.0 for Windows 10 (version 2004 on) and ARM64. One Rust
-program of about 3 MB, no framework, no web view. The
-[README](README.md) says what it does for people; this file says how it works
-and what to watch out for. Keep it true: when you change something described
-here, change it here too.
-
-## Commands
-
-```powershell
-cargo test --quiet                      # all tests; about half a minute
-cargo build --release                   # 1 to 4 minutes (LTO)
-powershell -ExecutionPolicy Bypass -File scripts\install.ps1    # build, then install to .\app and start
-python scripts\pictures.py              # draws docs\pictures again (needs Pillow)
-python scripts\film.py                  # the README's film, link.png and dist\film.mp4 (needs ffmpeg too)
-powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.2.3 -Notes "..." -Arm64 -Publish
-powershell -ExecutionPolicy Bypass -File scripts\store.ps1      # the Microsoft Store's package, into dist
-```
-
-- Rust 2024, `windows` crate 0.101, MSVC toolchain. `.cargo/config.toml` links
-  the C runtime statically, so no redistributable is needed.
-- `#[ignore]`d tests touch the real PC (they read windows, start Office or
-  LibreOffice, play with the tray). Read one before running it. Those called
-  `picture_...` only draw pictures and are safe.
-- On the owner's PC, Rust is in `E:\Rust` and everything the build writes
-  belongs on `E:`, never on `C:`. `install.ps1` and `release.ps1` set this up.
-  For cargo by hand, set:
-  `RUSTUP_HOME=E:\Rust\rustup`, `CARGO_HOME=E:\Rust\cargo`,
-  `TEMP` and `TMP` = `<repo>\.tmp`, and put `E:\Rust\cargo\bin` on `PATH`.
-- `app\`, `.tmp\`, `dist\` and `target\` are not in git. `app\` is the owner's
-  own installed copy, **with their settings and history in `app\data`**.
+Build and test from the workspace root using ../README.md. The shell owns startup, the message loop, Direct3D and shutdown. The overlay attaches in src/lib.rs. The architectural notes below describe the upstream library. Standalone setup, signing and release instructions do not apply.
 
 ## How it is put together
 
@@ -128,7 +94,7 @@ an identity; the setup refuses older ones. What differs on Windows 10:
   Fluent ones. Some glyphs aren't in MDL2: `old_glyph` in `ui/painter.rs` gives
   each another. A new icon needs a look there.
 - **Windows' own volume popup** has another window (`CLASS_10` in `popups/osd.rs`).
-- **The identity package** is `pixelperch-win10.msix` (see "Setup").
+- **The identity package** is `goat-win10.msix` (see "Setup").
 - `NP_AS_10=1` makes tests draw as Windows 10 does.
 
 ARM64 is the same source built for `aarch64-pc-windows-msvc`, with files of its
@@ -176,7 +142,7 @@ copies ask the newest release for `update-arm64.json`.
   two seconds after such a click the app is brought forward once more, and only
   if a real fullscreen window (not a maximised one) took the front without a
   click or key of the user's.
-- **PixelPerch's own windows** are known by process id, not by path, and their
+- **goat's own windows** are known by process id, not by path, and their
   button falls back to the window's own icon (`icon_sources`, #261).
 - **A tucked dock comes out when an app flashes** (`Hiding::flash` in `hide.rs`,
   `show_flash` in `tuck.rs`, #293), never over a game.
@@ -266,19 +232,19 @@ Installing is per user: no administrator, an entry in `HKCU\...\Uninstall`, a
 Start menu shortcut, and the Run entry the app itself writes at its start.
 
 **Package identity** (`setup/identity.rs`). Reading notifications needs one. A
-small signed package (`package\pixelperch.msix`) with an "external location"
+small signed package (`package\goat.msix`) with an "external location"
 gives it to the exe in its folder.
 
 - Windows ends every process of a package when the package is removed. So the
   setup must not belong to it: as built, the manifest names a package that
-  doesn't exist (`PixelPerch.SetupApp`), and installing writes the same bytes
-  with `PixelPerch.Personal`. Both names have the same length on purpose.
+  doesn't exist (`goat.SetupApp`), and installing writes the same bytes
+  with `goat.Personal`. Both names have the same length on purpose.
 - **The portable copy** never goes through the installer, so `release.ps1` writes
   that name into it. Copies up to 1.3.0 still had the setup's name, and "Set up"
   in the Notifications tab did nothing (#253): `identity::set_up` now renames
   such an exe first (`install::become_app`), then registers and starts again.
-- Windows 10 and ARM64 have packages of their own (`pixelperch-win10.msix`,
-  `pixelperch-arm64.msix`) with a second certificate, made by
+- Windows 10 and ARM64 have packages of their own (`goat-win10.msix`,
+  `goat-arm64.msix`) with a second certificate, made by
   `make-package.ps1 -Others`, so nobody on Windows 11 x64 is asked again.
 - The certificate's key was destroyed after signing (`make-package.ps1`), so
   trusting it can't be abused. A new package therefore means a new certificate
@@ -295,14 +261,14 @@ is installed only on a click.
 
 - `signed_text` in `update/offer.rs` and the text in `scripts\sign-update.ps1`
   must stay the same.
-- To try updates without GitHub, build with `PIXELPERCH_FEED` set to an address
+- To try updates without GitHub, build with `goat_FEED` set to an address
   such as `http://127.0.0.1:8765/` and serve the two files there. `release.ps1`
   clears that variable.
 
 ## Making a release
 
 1. Everything committed, tests green, on the branch that is pushed.
-2. The update key is in `..\PixelPerch-Keys\update-key.txt`, next to the
+2. The update key is in `..\goat-Keys\update-key.txt`, next to the
    repository, never inside it. **Never print, commit or upload it.** If it is
    lost, installed copies can't be updated any more. Don't run `make-keys.ps1`
    on a PC without it: that would make a different key.
@@ -318,8 +284,8 @@ is installed only on a click.
    as the release page should read; the "Which file do I need?" section is
    left out in the app.
 4. A release always has these six files, under exactly these names:
-   `PixelPerch-Setup.exe`, `PixelPerch-portable-x64.zip`, `update.json`, and
-   `PixelPerch-Setup-arm64.exe`, `PixelPerch-portable-arm64.zip`,
+   `goat-Setup.exe`, `goat-portable-x64.zip`, `update.json`, and
+   `goat-Setup-arm64.exe`, `goat-portable-arm64.zip`,
    `update-arm64.json`. If the script stops after the tag was pushed, create the
    release by hand with all six (`gh release create vX.Y.Z <files> --latest`).
 5. **Only the owner says when.** Nothing is pushed or published before that: not
@@ -333,7 +299,7 @@ version is a GitHub release and one upload there (Partner Center, **Start
 update**, Packages), which only the owner can do.
 
 `cargo --features store`, built and packed by `scripts\store.ps1` into
-`dist\PixelPerch-Store-<version>.msix`. It is unsigned: the Store signs it. What
+`dist\goat-Store-<version>.msix`. It is unsigned: the Store signs it. What
 to fill in there is in `package\store\listing.md`; its pictures come from
 `python scripts\pictures.py store`. `src/store.rs` is the only new module;
 everywhere else, look for `STORE`. `MinVersion` in its manifest is 10.0.19041.0
@@ -524,7 +490,7 @@ When trying things in the running app on somebody's PC:
   the first zero (`first_string` in `taskmgr/sys.rs`).
 - `WM_CLOSE` to the app's windows is not "quit". `WM_APP_QUIT` is.
 - A running exe can be renamed but not deleted. Updating relies on that;
-  `pixelperch.old` is removed at the next start.
+  `goat.old` is removed at the next start.
 - The text painter centres vertically in its rectangle. Give text only the
   height of the lines it needs.
 - Text on a composition surface must sit at whole pixels, or it shakes from one
@@ -593,7 +559,7 @@ Windows 10 and ARM64; its list is further down. The one before was 1.3.0
   accent of their own; it follows when Windows' changes.
 - **Hidden closed island** (`[island] idle = "hidden"`).
 - **Drive cards** (`widgets/drives.rs`) open the drive in File Explorer.
-- **Smooth wheel and a thin scrollbar** in the island's lists.
+- **goat wheel and a thin scrollbar** in the island's lists.
 - **Tray icons on every screen** (`[taskbar] tray = "all"`), Jump Lists, and
   previews through Windows' own handlers: see "The dock" above.
 - The island follows the pointer to another screen while a fullscreen app hides
@@ -798,7 +764,7 @@ The setup and the portable copy on GitHub stay free. The Microsoft Store's copy
 costs a one-time 1.99 USD (since 2026-12-17): the same app with the same features, so
 never build anything for only one of them.
 
-The wiki is a git repository of its own (`PixelPerch.wiki.git`, branch
+The wiki is a git repository of its own (`goat.wiki.git`, branch
 `master`); when the README or a decision changes, so does it.
 
 ## Not proven yet

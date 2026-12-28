@@ -1249,7 +1249,6 @@ impl View {
     }
 }
 
-/// A tiny island as the logo, the app's name and "Settings".
 /// Where the Support link sits: at the sidebar's foot, when that is
 /// clear of the pages above it; otherwise only the About card has it.
 fn support_spot(h: f32, pages: usize) -> Option<RectF> {
@@ -1279,11 +1278,8 @@ fn nav_item(p: &mut Painter, r: RectF, look: Look, on: bool, colour: Rgba, glyph
     p.text(name, RectF { x: r.x + 44.0, w: r.w - 50.0, ..r }, &st);
 }
 
-/// The app's name over "Settings", beside its little notch.
 fn draw_brand(p: &mut Painter) {
-    let accent = p.theme.accent;
-    p.round_rect(RectF { x: 20.0, y: 32.0, w: 26.0, h: 10.0 }, 5.0, Rgba(0, 0, 0, 0xFF));
-    p.circle(41.0, 37.0, 2.0, accent);
+    p.goat_logo(RectF { x: 15.0, y: 20.0, w: 36.0, h: 36.0 });
     let title = TextStyle { size: 14.0, weight: 600, color: ink(), ..TextStyle::default() };
     p.text("goat", RectF { x: 56.0, y: 22.0, w: 160.0, h: 20.0 }, &title);
     let sub = TextStyle { size: 12.0, color: faint(0xA8), ..TextStyle::default() };

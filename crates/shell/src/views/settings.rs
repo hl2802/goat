@@ -463,13 +463,13 @@ fn rows(l: &mut List, p: Page) {
             l.note(tr("Login codes are forgotten when goat closes, unless you pin one. Notifications are only read while the home panel, the pill or login codes need them."));
             l.toggle(tr("Remember what I copy"), tr("Passwords from password managers are always skipped"), cfg.feeds.clipboard, |c| c.feeds.clipboard ^= true);
             l.section(tr("What goes online"));
-            l.note(tr("GitHub is asked for new versions, unless you switch that off. The rest only if you switch it on: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser."));
+            l.note(tr("Optional online features: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser."));
             l.button(tr("Your data"), "", tr("Open folder"), Act::Url(goat_platform::util::data_dir().to_string_lossy().into_owned()));
         }
         Page::About => {
             l.section(goat_core::APP);
             let title = format!("{} {}", tr("Version"), Version::own());
-            drop(l.row(&title, "goat", 0.0));
+            let _ = l.row(&title, "goat", 0.0);
             l.note(tr("Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));
             l.button(tr("Quit"), tr("The Windows taskbar comes back at once"), tr("Quit"), Act::Quit);
         }

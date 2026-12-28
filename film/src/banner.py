@@ -63,25 +63,11 @@ def draw(s, t, k):
     B_.content(s, m, t, th)
     s.shade(FLAT, 960, 425, 760, 230, 0.42)
     f = font(118, 600)
-    w_ = f.getlength('Smooth')
+    w_ = f.getlength('goat')
     q = 132.0
     x = 960 - (q + 34 + w_) / 2
-    g = 10.0
-    a = (q - g) / 2
-    y = 430 - q / 2
-    for i, (ix, iy) in enumerate(((0, 0), (1, 0), (0, 1), (1, 1))):
-        b_ = (x + ix * (a + g), y + iy * (a + g), a, a)
-        s.glass(
-            FLAT @ around(b_[0] + a / 2, b_[1] + a / 2, S(1 + 0.05 * pulse(u, 0.05 + i * 0.06, 0.05, 0.12))),
-            [b_],
-            [a * 0.38],
-            dict(top=(0, 0, 0, 0), bottom=(0, 0, 0, 0), rim=(1, 1, 1, 0.42)),
-            lens=0,
-            bez=12,
-            shade=0.8,
-            fill=(*TILE[i], 1.0),
-        )
-    s.say(FLAT, 'Smooth', x + q + 34, 430 + 41, 118, WHITE, shadow=0.3)
+    s.pic(FLAT, GOAT_LOGO, (x, 430 - q / 2, q, q))
+    s.say(FLAT, 'goat', x + q + 34, 430 + 41, 118, WHITE, shadow=0.3)
 
 
 def both(s, t):
