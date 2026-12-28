@@ -54,6 +54,19 @@ Cả hai cách đều đưa bạn đến thư mục chứa `goat.exe`. Hãy gi�
 </p>
 <p align="center"><em>Cùng một bảng chính ở chế độ tối và sáng. Các ảnh giao diện dùng dữ liệu minh họa.</em></p>
 
+## Dynamic Island ở cạnh trên màn hình
+
+Khi thu gọn, Island chỉ chiếm một khoảng nhỏ ở giữa mép trên màn hình. Mở Island và chọn một biểu tượng trên hàng thẻ để chuyển giữa các công cụ.
+
+![Dynamic Island thu gọn với đồng hồ và ngày tháng](island/docs/pictures/closed.png)
+
+| Nghe nhạc lúc làm việc | Điều khiển nhanh |
+| :--- | :--- |
+| [![Thẻ nhạc trên nền hồ lúc hoàng hôn](docs/images/island-music.png)](docs/images/island-music.png) | [![Thẻ điều khiển trên nền núi lúc bình minh](docs/images/island-controls.png)](docs/images/island-controls.png) |
+| Chọn **nốt nhạc** để chuyển bài, tạm dừng hoặc kéo thanh tiến độ đến đoạn muốn nghe. | Chọn **bánh răng** để chỉnh âm lượng, độ sáng hoặc truy cập Wi-Fi và Bluetooth. |
+
+*Hai ảnh minh họa dựa trên giao diện của goat. Nhấn vào ảnh để xem kích thước đầy đủ.*
+
 ![Trang Chung với nút mở cài đặt Dynamic Island, tùy chọn ngôn ngữ và khởi động cùng Windows](docs/images/settings-general.png)
 
 Trong **Chung**, bạn cũng có thể chọn kích thước, đổi ngôn ngữ và bật **Khởi động cùng Windows**. Nếu muốn dùng hằng ngày, hãy lưu tệp ở vị trí cố định trước khi bật tùy chọn này.
