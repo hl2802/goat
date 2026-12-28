@@ -327,7 +327,6 @@ Not converted	No convertido
 Not converted: {}	No convertido: {}
 Not converted: {} and {} more	No convertidos: {} y {} más
 Not read yet	Aún no leído
-Not set up	No configurado
 Not saved. goat can't write to its folder: {}	No se guardó. goat no puede escribir en su carpeta: {}
 Not saved. There is a mistake in config.toml.	No se guardó. Hay un error en config.toml.
 Not supported on this Windows build	No compatible con esta compilación de Windows
@@ -342,9 +341,7 @@ Nothing playing	No suena nada
 Notification access is off	El acceso a notificaciones está desactivado
 Notifications	Notificaciones
 Notifications aren't set up: {}. You can do it later in the Notifications tab.	Las notificaciones no están configuradas: {}. Puedes hacerlo más tarde en la pestaña Notificaciones.
-Notifications couldn't be set up: {}	No se pudieron configurar las notificaciones: {}
 Notifications in the island	Notificaciones en la isla
-Notifications need your permission	Las notificaciones necesitan tu permiso
 Notifications: not set up yet: see the Notifications tab	Notificaciones: aún sin configurar: consulta la pestaña Notificaciones
 Notifications: set up	Notificaciones: configuradas
 Ocean	Océano
@@ -386,7 +383,6 @@ Paste link	Pegar vínculo
 Paste on click	Pegar al hacer clic
 Pause notch	Pausar muesca
 Paused	En pausa
-Permission wasn't given	No se concedió el permiso
 Photos	Fotos
 Pick an area or a window, from any app	Elige un área o una ventana, desde cualquier aplicación
 Pin to taskbar	Anclar a la barra de tareas
@@ -432,7 +428,6 @@ Same as Windows	Igual que Windows
 Saved as {}	Guardado como {}
 Saved just now	Guardado ahora mismo
 Saved {} ago	Guardado hace {}
-Say Yes when Windows asks	Di Sí cuando Windows pregunte
 Screen	Pantalla
 Screen time	Tiempo de pantalla
 Screens	Pantallas
@@ -446,8 +441,6 @@ Search the web for “{}”	Buscar “{}” en la web
 Second screen only	Solo segunda pantalla
 Secured	Segura
 Select all	Seleccionar todo
-Set up	Configurar
-Setting up	Configurando
 Settings	Configuración
 Settings and clipboard history live here	La configuración y el historial del portapapeles se guardan aquí
 Settings error	Error de configuración
@@ -604,7 +597,6 @@ Windows Security	Seguridad de Windows
 Windows Update	Windows Update
 Windows accent colour	Color de énfasis de Windows
 Windows asks for your permission once	Windows te pide permiso una vez
-Windows asks once; goat then restarts	Windows pregunta una vez; luego goat se reinicia
 Windows behind don't show through; music colours still do	Las ventanas de detrás no se transparentan; los colores de la música sí
 Windows can't read that picture	Windows no puede leer esa imagen
 Windows couldn't join {}	Windows no pudo conectarse a {}
@@ -612,7 +604,6 @@ Windows couldn't list Wi-Fi networks	Windows no pudo mostrar las redes Wi-Fi
 Windows couldn't switch the display mode	Windows no pudo cambiar el modo de pantalla
 Windows didn't allow it just now	Windows no lo permitió ahora
 Windows didn't change the mobile hotspot	Windows no cambió el punto de acceso móvil
-Windows didn't take the certificate	Windows no aceptó el certificado
 Windows didn't take the picture	Windows no aceptó la imagen
 Windows didn't turn {} on	Windows no activó {}
 Windows features	Características de Windows

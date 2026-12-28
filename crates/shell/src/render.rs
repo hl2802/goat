@@ -1,4 +1,4 @@
-//! Draws any view into a file, without touching the screen: `smooth --render home out.png`.
+//! Draws any view into a file, without touching the screen: `goat --render home out.png`.
 //! Used to look at the interface while working on it, and for the pictures in the docs.
 use crate::state::*;
 use crate::ui::*;

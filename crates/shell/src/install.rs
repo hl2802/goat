@@ -52,7 +52,7 @@ fn home() -> PathBuf {
     folder("LOCALAPPDATA", r"Programs\Goat")
 }
 fn shortcut() -> PathBuf {
-    folder("APPDATA", r"Microsoft\Windows\Start Menu\Programs\Goat.lnk")
+    folder("APPDATA", r"Microsoft\Windows\Start Menu\Programs\goat.lnk")
 }
 
 /// Ask the running copy to leave, and wait until its file is free.
@@ -135,7 +135,7 @@ pub fn uninstall() -> Done {
     crate::update::clean_beside(&to);
     util::reg_delete_tree(HKEY_CURRENT_USER, REMOVE);
     // A folder chosen by a variable may hold more than our files.
-    let ours = std::env::var_os("SMOOTH_HOME").is_none() && util::data_dir().exists();
+    let ours = std::env::var_os("GOAT_HOME").is_none() && util::data_dir().exists();
     if ours && ask(tr("Delete your settings, notes and lists too?"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
         let _ = std::fs::remove_dir_all(util::data_dir());
     } else if ours {
@@ -155,7 +155,7 @@ pub fn uninstall() -> Done {
 }
 
 pub fn failed(e: &Error) {
-    if std::env::var_os("SMOOTH_TEST").is_some() {
+    if std::env::var_os("GOAT_TEST").is_some() {
         return eprintln!("{e}");
     }
     unsafe {
@@ -302,13 +302,13 @@ mod tests {
 
     #[test]
     fn knows_which_copy_a_status_line_runs() {
-        assert_eq!(copy("C:/Apps/smooth.exe --claude-statusline"), Some(Path::new("C:/Apps/smooth.exe")));
-        assert_eq!(copy("\"C:/My Apps/smooth.exe\" --claude-statusline"), Some(Path::new("C:/My Apps/smooth.exe")));
+        assert_eq!(copy("C:/Apps/goat.exe --claude-statusline"), Some(Path::new("C:/Apps/goat.exe")));
+        assert_eq!(copy("\"C:/My Apps/goat.exe\" --claude-statusline"), Some(Path::new("C:/My Apps/goat.exe")));
         for own in [
-            "bash -c 'C:/Apps/smooth.exe --claude-statusline | head -1'",
-            "& \"C:/Apps/smooth.exe\" --claude-statusline",
-            "C:/wrap.exe C:/Apps/smooth.exe --claude-statusline",
-            "~/smooth.exe --claude-statusline",
+            "bash -c 'C:/Apps/goat.exe --claude-statusline | head -1'",
+            "& \"C:/Apps/goat.exe\" --claude-statusline",
+            "C:/wrap.exe C:/Apps/goat.exe --claude-statusline",
+            "~/goat.exe --claude-statusline",
             "ccusage statusline",
         ] {
             assert_eq!(copy(own), None, "{own}");

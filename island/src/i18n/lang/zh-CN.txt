@@ -327,7 +327,6 @@ Not converted	未转换
 Not converted: {}	未转换：{}
 Not converted: {} and {} more	未转换：{} 及另外 {} 个
 Not read yet	尚未读取
-Not set up	未设置
 Not saved. goat can't write to its folder: {}	未保存。goat 无法写入其文件夹：{}
 Not saved. There is a mistake in config.toml.	未保存。config.toml 中有错误。
 Not supported on this Windows build	此 Windows 版本不支持
@@ -342,9 +341,7 @@ Nothing playing	未在播放
 Notification access is off	通知访问权限已关闭
 Notifications	通知
 Notifications aren't set up: {}. You can do it later in the Notifications tab.	通知未设置：{}。你可以稍后在“通知”标签页中设置。
-Notifications couldn't be set up: {}	无法设置通知：{}
 Notifications in the island	灵动岛中的通知
-Notifications need your permission	通知需要你的许可
 Notifications: not set up yet: see the Notifications tab	通知：尚未设置，请查看“通知”标签页
 Notifications: set up	通知：已设置
 Ocean	海洋
@@ -386,7 +383,6 @@ Paste link	粘贴链接
 Paste on click	单击即粘贴
 Pause notch	暂停刘海
 Paused	已暂停
-Permission wasn't given	未获得许可
 Photos	照片
 Pick an area or a window, from any app	在任何应用中选择区域或窗口
 Pin to taskbar	固定到任务栏
@@ -432,7 +428,6 @@ Same as Windows	与 Windows 相同
 Saved as {}	已另存为 {}
 Saved just now	刚刚已保存
 Saved {} ago	{}前已保存
-Say Yes when Windows asks	Windows 询问时，请选择“是”
 Screen	屏幕
 Screen time	屏幕使用时间
 Screens	多个屏幕
@@ -446,8 +441,6 @@ Search the web for “{}”	在网上搜索“{}”
 Second screen only	仅第二屏幕
 Secured	安全
 Select all	全选
-Set up	设置
-Setting up	正在设置
 Settings	设置
 Settings and clipboard history live here	设置和剪贴板历史记录保存在这里
 Settings error	设置错误
@@ -604,7 +597,6 @@ Windows Security	Windows 安全中心
 Windows Update	Windows 更新
 Windows accent colour	Windows 强调色
 Windows asks for your permission once	Windows 会请求一次你的许可
-Windows asks once; goat then restarts	Windows 会询问一次，随后 goat 将重启
 Windows behind don't show through; music colours still do	后方窗口不会透出；音乐颜色仍会显示
 Windows can't read that picture	Windows 无法读取该图片
 Windows couldn't join {}	Windows 无法连接到 {}
@@ -612,7 +604,6 @@ Windows couldn't list Wi-Fi networks	Windows 无法列出 WLAN 网络
 Windows couldn't switch the display mode	Windows 无法切换显示模式
 Windows didn't allow it just now	Windows 刚刚未允许此操作
 Windows didn't change the mobile hotspot	Windows 未更改移动热点
-Windows didn't take the certificate	Windows 未接受该证书
 Windows didn't take the picture	Windows 未接受该图片
 Windows didn't turn {} on	Windows 未能开启 {}
 Windows features	Windows 功能

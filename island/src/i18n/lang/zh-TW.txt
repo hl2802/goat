@@ -327,7 +327,6 @@ Not converted	未轉換
 Not converted: {}	未轉換：{}
 Not converted: {} and {} more	未轉換：{} 及另外 {} 個
 Not read yet	尚未讀取
-Not set up	未設定
 Not saved. goat can't write to its folder: {}	未儲存。goat 無法寫入其資料夾：{}
 Not saved. There is a mistake in config.toml.	未儲存。config.toml 中有錯誤。
 Not supported on this Windows build	此 Windows 版本不支援
@@ -342,9 +341,7 @@ Nothing playing	未在播放
 Notification access is off	通知存取權限已關閉
 Notifications	通知
 Notifications aren't set up: {}. You can do it later in the Notifications tab.	通知未設定：{}。你可以稍後在“通知”索引標籤中設定。
-Notifications couldn't be set up: {}	無法設定通知：{}
 Notifications in the island	靈動島中的通知
-Notifications need your permission	通知需要取得你的權限
 Notifications: not set up yet: see the Notifications tab	通知：尚未設定，請檢視“通知”索引標籤
 Notifications: set up	通知：已設定
 Ocean	海洋
@@ -386,7 +383,6 @@ Paste link	貼上連結
 Paste on click	按一下即貼上
 Pause notch	暫停瀏海
 Paused	已暫停
-Permission wasn't given	未取得權限
 Photos	照片
 Pick an area or a window, from any app	在任何應用程式中選擇區域或視窗
 Pin to taskbar	固定到工作列
@@ -432,7 +428,6 @@ Same as Windows	與 Windows 相同
 Saved as {}	已另存為 {}
 Saved just now	剛剛已儲存
 Saved {} ago	{}前已儲存
-Say Yes when Windows asks	Windows 詢問時，請選擇“是”
 Screen	螢幕
 Screen time	螢幕使用時間
 Screens	螢幕
@@ -446,8 +441,6 @@ Search the web for “{}”	在網路上搜尋「{}」
 Second screen only	僅第二螢幕
 Secured	安全
 Select all	全選
-Set up	設定
-Setting up	正在設定
 Settings	設定
 Settings and clipboard history live here	設定和剪貼簿歷程記錄儲存在這裡
 Settings error	設定錯誤
@@ -604,7 +597,6 @@ Windows Security	Windows 安全性
 Windows Update	Windows 更新
 Windows accent colour	Windows 強調色
 Windows asks for your permission once	Windows 只會向你要求一次權限
-Windows asks once; goat then restarts	Windows 會詢問一次，隨後 goat 將重新啟動
 Windows behind don't show through; music colours still do	後方視窗不會透出；音樂顏色仍會顯示
 Windows can't read that picture	Windows 無法讀取該圖片
 Windows couldn't join {}	Windows 無法連線到 {}
@@ -612,7 +604,6 @@ Windows couldn't list Wi-Fi networks	Windows 無法列出 Wi-Fi 網路
 Windows couldn't switch the display mode	Windows 無法切換顯示模式
 Windows didn't allow it just now	Windows 剛剛未允許此操作
 Windows didn't change the mobile hotspot	Windows 未更改行動熱點
-Windows didn't take the certificate	Windows 未接受該憑證
 Windows didn't take the picture	Windows 未接受該圖片
 Windows didn't turn {} on	Windows 未能開啟 {}
 Windows features	Windows 功能

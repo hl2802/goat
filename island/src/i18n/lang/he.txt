@@ -362,7 +362,6 @@ Not converted	לא הומר
 Not converted: {}	לא הומר: {}
 Not converted: {} and {} more	לא הומרו: {} ועוד {}
 Not read yet	עדיין לא נקרא
-Not set up	לא הוגדר
 Not saved. goat can't write to its folder: {}	לא נשמר. goat לא יכול לכתוב לתיקייה שלו: {}
 Not saved. There is a mistake in config.toml.	לא נשמר. יש שגיאה ב-config.toml.
 Not supported on this Windows build	לא נתמך בגרסת Windows זו
@@ -378,9 +377,7 @@ Nothing to do	אין מה לעשות
 Notification access is off	הגישה להודעות כבויה
 Notifications	הודעות
 Notifications aren't set up: {}. You can do it later in the Notifications tab.	ההודעות לא הוגדרו: {}. אפשר לעשות זאת מאוחר יותר בכרטיסיית ההודעות.
-Notifications couldn't be set up: {}	לא ניתן היה להגדיר הודעות: {}
 Notifications in the island	הודעות באי
-Notifications need your permission	ההודעות זקוקות להרשאתך
 Notifications: not set up yet: see the Notifications tab	הודעות: עדיין לא הוגדרו: ראה את כרטיסיית ההודעות
 Notifications: set up	הודעות: הוגדרו
 Ocean	אוקיינוס
@@ -430,7 +427,6 @@ Paste link	הדבק קישור
 Paste on click	הדבקה בלחיצה
 Pause notch	השהה את האי
 Paused	מושהה
-Permission wasn't given	ההרשאה לא ניתנה
 Photos	תמונות
 Pick an area or a window, from any app	בחר אזור או חלון, מכל יישום
 Pin to taskbar	הצמד לשורת המשימות
@@ -486,7 +482,6 @@ Same as Windows	כמו ב-Windows
 Saved as {}	נשמר בשם {}
 Saved just now	נשמר כרגע
 Saved {} ago	נשמר לפני {}
-Say Yes when Windows asks	לחץ "כן" כש-Windows ישאל
 Screen	מסך
 Screen time	זמן מסך
 Screen {}	מסך {}
@@ -501,8 +496,6 @@ Search on the dock	חיפוש בתחנת העגינה
 Search the web for “{}”	חפש באינטרנט את "{}"
 Second screen only	מסך שני בלבד
 Secured	מאובטח
-Set up	הגדר
-Setting up	מגדיר
 Settings	הגדרות
 Settings and clipboard history live here	ההגדרות והיסטוריית לוח ההעתקה נשמרות כאן
 Settings error	שגיאה בהגדרות
@@ -687,7 +680,6 @@ Windows Security	אבטחת Windows
 Windows Update	Windows Update
 Windows accent colour	צבע ההדגשה של Windows
 Windows asks for your permission once	Windows מבקש את הרשאתך פעם אחת
-Windows asks once; goat then restarts	Windows שואל פעם אחת; לאחר מכן goat מופעל מחדש
 Windows behind don't show through; music colours still do	חלונות מאחור לא נראים דרכו; צבעי המוזיקה עדיין כן
 Windows blue	כחול של Windows
 Windows can't read that picture	Windows לא יכול לקרוא את התמונה
@@ -696,7 +688,6 @@ Windows couldn't list Wi-Fi networks	Windows לא הצליח להציג רשתו
 Windows couldn't switch the display mode	Windows לא הצליח להחליף את מצב התצוגה
 Windows didn't allow it just now	Windows לא אפשר זאת כרגע
 Windows didn't change the mobile hotspot	Windows לא שינה את הנקודה החמה לנייד
-Windows didn't take the certificate	Windows לא קיבל את האישור
 Windows didn't take the picture	Windows לא קיבל את התמונה
 Windows didn't turn {} on	Windows לא הפעיל את {}
 Windows features	תכונות Windows

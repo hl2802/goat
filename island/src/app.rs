@@ -39,7 +39,6 @@ use crate::notifications::windows_settings;
 use crate::panels::{Ctx, Panel, PanelId, panel_order};
 use crate::popups::sources::{self, AudioWatch, BluetoothWatch, WifiWatch};
 use crate::popups::volume_keys::{self, VolumeKeys};
-use crate::setup::identity::Outcome;
 use crate::popups::{self as popup, PopupKind, PopupQueue};
 use crate::preview::{Preview, Signal};
 use crate::presence::{HoverDwell, Presence, ToggleDecision, catch_zone, closed_click_through, hover_zone, opens_on_hover, presence, rest_size_for, should_pin_lyrics, toggle_action, unseen};
@@ -82,7 +81,7 @@ const TIMER_PREVIEW: usize = 8;
 const TIMER_SHOT: usize = 9;
 const SHOT_WAIT_MS: u32 = 450;
 const GLYPH_UPDATE: char = '\u{E896}';
-const GLYPH_BELL_OFF: char = '\u{E7ED}';
+
 /// Windows have settled after another one came to the front.
 const TIMER_SETTLE: usize = 11;
 const SETTLE_MS: u32 = 400;
@@ -1898,10 +1897,6 @@ impl App {
                 self.redraw();
             }
             AppEvent::Update(s) => self.on_update(s),
-            AppEvent::Identity(ref how) => {
-                self.on_identity(how);
-                self.route_to_panels(&e);
-            }
             AppEvent::ShowRequested => self.set_paused(false),
             AppEvent::ConfigError(e) => {
                 log::debug(&format!("config.toml: {e}"));
@@ -2344,16 +2339,6 @@ impl App {
         }
         crate::settings::window::refresh();
         self.redraw();
-    }
-
-    /// Notifications were set up, or not.
-    fn on_identity(&mut self, how: &Outcome) {
-        match how {
-            // It counts from the next start on.
-            Outcome::Done => self.run_tray(TrayCommand::Restart),
-            Outcome::Declined => self.note(GLYPH_BELL_OFF, tr("Not set up"), tr("Permission wasn't given")),
-            Outcome::Failed(e) => self.push_popup(PopupKind::Error(trf("Notifications couldn't be set up: {}", &[e]))),
-        }
     }
 
     /// Not at once: destroying the window frees what is running here.

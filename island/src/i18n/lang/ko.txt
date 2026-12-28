@@ -327,7 +327,6 @@ Not converted	변환되지 않음
 Not converted: {}	변환되지 않음: {}
 Not converted: {} and {} more	변환되지 않음: {} 외 {}개
 Not read yet	아직 읽지 않음
-Not set up	설정되지 않음
 Not saved. goat can't write to its folder: {}	저장되지 않았습니다. goat 폴더에 쓸 수 없습니다: {}
 Not saved. There is a mistake in config.toml.	저장되지 않았습니다. config.toml에 오류가 있습니다.
 Not supported on this Windows build	이 Windows 빌드에서는 지원되지 않음
@@ -342,9 +341,7 @@ Nothing playing	재생 중인 항목 없음
 Notification access is off	알림 액세스가 꺼져 있음
 Notifications	알림
 Notifications aren't set up: {}. You can do it later in the Notifications tab.	알림이 설정되지 않았습니다: {}. 나중에 알림 탭에서 설정할 수 있습니다.
-Notifications couldn't be set up: {}	알림을 설정할 수 없습니다: {}
 Notifications in the island	아일랜드 알림
-Notifications need your permission	알림을 표시하려면 권한이 필요합니다
 Notifications: not set up yet: see the Notifications tab	알림: 아직 설정되지 않음: 알림 탭을 확인하세요
 Notifications: set up	알림: 설정됨
 Ocean	바다
@@ -386,7 +383,6 @@ Paste link	링크 붙여넣기
 Paste on click	클릭하면 붙여넣기
 Pause notch	노치 일시 중지
 Paused	일시 중지됨
-Permission wasn't given	권한이 부여되지 않았습니다
 Photos	사진
 Pick an area or a window, from any app	어느 앱에서나 영역이나 창을 선택
 Pin to taskbar	작업 표시줄에 고정
@@ -432,7 +428,6 @@ Same as Windows	Windows와 동일
 Saved as {}	{}(으)로 저장됨
 Saved just now	방금 저장됨
 Saved {} ago	{} 전에 저장됨
-Say Yes when Windows asks	Windows에서 물으면 예를 선택하세요
 Screen	화면
 Screen time	화면 사용 시간
 Screens	화면
@@ -446,8 +441,6 @@ Search the web for “{}”	웹에서 “{}” 검색
 Second screen only	두 번째 화면만
 Secured	보안
 Select all	모두 선택
-Set up	설정
-Setting up	설정 중
 Settings	설정
 Settings and clipboard history live here	설정과 클립보드 기록이 여기에 저장됩니다
 Settings error	설정 오류
@@ -604,7 +597,6 @@ Windows Security	Windows 보안
 Windows Update	Windows 업데이트
 Windows accent colour	Windows 강조 색
 Windows asks for your permission once	Windows에서 권한을 한 번 요청합니다
-Windows asks once; goat then restarts	Windows에서 한 번 물은 후 goat가 다시 시작됩니다
 Windows behind don't show through; music colours still do	뒤의 창은 비치지 않지만 음악 색상은 계속 표시됩니다
 Windows can't read that picture	Windows에서 이 사진을 읽을 수 없습니다
 Windows couldn't join {}	Windows에서 {}에 연결할 수 없습니다
@@ -612,7 +604,6 @@ Windows couldn't list Wi-Fi networks	Windows에서 Wi-Fi 네트워크 목록을 
 Windows couldn't switch the display mode	Windows에서 디스플레이 모드를 전환할 수 없습니다
 Windows didn't allow it just now	Windows에서 방금 허용하지 않았습니다
 Windows didn't change the mobile hotspot	Windows에서 모바일 핫스팟을 변경하지 않았습니다
-Windows didn't take the certificate	Windows에서 인증서를 받아들이지 않았습니다
 Windows didn't take the picture	Windows에서 사진을 적용하지 않았습니다
 Windows didn't turn {} on	Windows에서 {}을(를) 켜지 않았습니다
 Windows features	Windows 기능

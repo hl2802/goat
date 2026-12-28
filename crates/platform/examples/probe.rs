@@ -1,4 +1,4 @@
-//! Print what the modules see. `cargo run -p smooth-platform --example probe -- wins apps`
+//! Print what the modules see. `cargo run -p goat-platform --example probe -- wins apps`
 use goat_platform::*;
 use std::time::Instant;
 fn show<T: std::fmt::Debug>(what: &'static str) -> Post<T> {
@@ -104,7 +104,7 @@ fn main() {
                 wait(2500);
             }
             "files" => {
-                for q in ["smooth", "zdj", "pdf"] {
+                for q in ["goat", "zdj", "pdf"] {
                     let t = Instant::now();
                     let r = files::search(q, 8);
                     println!("{q}: {:?} in {:?}", r.map(|v| v.len()), t.elapsed());

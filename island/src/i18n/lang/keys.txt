@@ -377,9 +377,8 @@ Not converted
 Not converted: {}
 Not converted: {} and {} more
 Not read yet
-Not saved. goat can't write to its folder: {}
 Not saved. There is a mistake in config.toml.
-Not set up
+Not saved. goat can't write to its folder: {}
 Not supported on this Windows build
 Not there now
 Notch
@@ -393,9 +392,7 @@ Nothing to do
 Notification access is off
 Notifications
 Notifications aren't set up: {}. You can do it later in the Notifications tab.
-Notifications couldn't be set up: {}
 Notifications in the island
-Notifications need your permission
 Notifications: not set up yet: see the Notifications tab
 Notifications: set up
 Ocean
@@ -422,12 +419,12 @@ Opacity
 Open
 Open Google Calendar's settings with the button below.
 Open Outlook's shared calendar settings with the button below.
-Open goat when you sign in
 Open Todoist's integration settings with the button below.
 Open after hovering
 Open config file
 Open corners
 Open data folder
+Open goat when you sign in
 Open height
 Open island
 Open island key
@@ -449,7 +446,6 @@ Paste link
 Paste on click
 Pause notch
 Paused
-Permission wasn't given
 Photos
 Pick an area or a window, from any app
 Pin lyrics
@@ -457,16 +453,6 @@ Pin lyrics over maximised windows
 Pin to taskbar
 Pinned
 Pinned items are always kept
-goat Settings
-goat Setup
-goat is removed
-goat is running
-goat is still in use: {}
-goat is still running and couldn't be closed: {}
-goat isn't in that folder any more
-goat needs Windows 11, or Windows 10 version 2004 or later.
-goat's controls on the island, or Windows' quick settings
-goat's own dock
 Player doesn't report progress
 Player to follow
 Point at the closed island, or click it
@@ -500,6 +486,7 @@ Remove
 Remove goat
 Remove goat from this PC?
 Removing. Windows may ask for your permission…
+Requires a signed goat package
 Rest the pointer on the island at the top of the screen to open it. It starts with Windows; that and everything else is in its Settings.
 Restart
 Restore
@@ -512,7 +499,6 @@ Saved as {}
 Saved just now
 Saved {} ago
 Saved. Anyone who has the file can read the notes in it.
-Say Yes when Windows asks
 Screen
 Screen time
 Screen {}
@@ -528,8 +514,6 @@ Search the web for “{}”
 Second screen only
 Secured
 Select all
-Set up
-Setting up
 Settings
 Settings and clipboard history live here
 Settings error
@@ -727,7 +711,6 @@ Windows Security
 Windows Update
 Windows accent colour
 Windows asks for your permission once
-Windows asks once; goat then restarts
 Windows behind don't show through; music colours still do
 Windows blue
 Windows can't read that picture
@@ -736,7 +719,6 @@ Windows couldn't list Wi-Fi networks
 Windows couldn't switch the display mode
 Windows didn't allow it just now
 Windows didn't change the mobile hotspot
-Windows didn't take the certificate
 Windows didn't take the picture
 Windows didn't turn {} on
 Windows features
@@ -769,6 +751,16 @@ Your info
 Your {} minute timer
 Yours
 admin
+goat Settings
+goat Setup
+goat is removed
+goat is running
+goat is still in use: {}
+goat is still running and couldn't be closed: {}
+goat isn't in that folder any more
+goat needs Windows 11, or Windows 10 version 2004 or later.
+goat's controls on the island, or Windows' quick settings
+goat's own dock
 min
 not on this PC yet
 now

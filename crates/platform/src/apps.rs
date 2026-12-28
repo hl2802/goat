@@ -575,7 +575,7 @@ mod tests {
         use std::sync::mpsc::channel;
         use std::time::Duration;
         use windows::Win32::System::Threading::SetEvent;
-        let dir = std::env::temp_dir().join(format!("smooth-apps-watch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("goat-apps-watch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let stop = unsafe { CreateEventW(None, true, false, None) }.unwrap();
@@ -614,7 +614,7 @@ mod tests {
     fn a_shortcut_keeps_its_arguments() {
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let windows = std::env::var("SystemRoot").unwrap();
-        let at = std::env::temp_dir().join(format!("smooth-arguments-{}.lnk", std::process::id()));
+        let at = std::env::temp_dir().join(format!("goat-arguments-{}.lnk", std::process::id()));
         write_link(&at, &format!(r"{windows}\System32\cmd.exe"), r#"/k dir "%SystemRoot%\Fonts""#, "").unwrap();
         let (target, args) = behind(&at.to_string_lossy());
         let _ = std::fs::remove_file(&at);

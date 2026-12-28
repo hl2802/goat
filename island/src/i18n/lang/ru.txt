@@ -327,7 +327,6 @@ Not converted	Не преобразовано
 Not converted: {}	Не преобразовано: {}
 Not converted: {} and {} more	Не преобразовано: {} и еще {}
 Not read yet	Еще не прочитано
-Not set up	Не настроено
 Not saved. goat can't write to its folder: {}	Не сохранено. goat не может записать в свою папку: {}
 Not saved. There is a mistake in config.toml.	Не сохранено. В config.toml есть ошибка.
 Not supported on this Windows build	Не поддерживается в этой сборке Windows
@@ -342,9 +341,7 @@ Nothing playing	Ничего не воспроизводится
 Notification access is off	Доступ к уведомлениям выключен
 Notifications	Уведомления
 Notifications aren't set up: {}. You can do it later in the Notifications tab.	Уведомления не настроены: {}. Это можно сделать позже на вкладке «Уведомления».
-Notifications couldn't be set up: {}	Не удалось настроить уведомления: {}
 Notifications in the island	Уведомления на острове
-Notifications need your permission	Для уведомлений нужно ваше разрешение
 Notifications: not set up yet: see the Notifications tab	Уведомления: еще не настроены, см. вкладку «Уведомления»
 Notifications: set up	Уведомления: настроены
 Ocean	Океан
@@ -386,7 +383,6 @@ Paste link	Вставить ссылку
 Paste on click	Вставлять по щелчку
 Pause notch	Приостановить вырез
 Paused	Пауза
-Permission wasn't given	Разрешение не получено
 Photos	Фотографии
 Pick an area or a window, from any app	Выберите область или окно в любом приложении
 Pin to taskbar	Закрепить на панели задач
@@ -432,7 +428,6 @@ Same as Windows	Как в Windows
 Saved as {}	Сохранено как {}
 Saved just now	Сохранено только что
 Saved {} ago	Сохранено {} назад
-Say Yes when Windows asks	Нажмите «Да», когда Windows спросит
 Screen	Экран
 Screen time	Экранное время
 Screens	Экраны
@@ -446,8 +441,6 @@ Search the web for “{}”	Искать «{}» в Интернете
 Second screen only	Только второй экран
 Secured	Защищено
 Select all	Выделить всё
-Set up	Настроить
-Setting up	Настройка
 Settings	Параметры
 Settings and clipboard history live here	Здесь хранятся параметры и журнал буфера обмена
 Settings error	Ошибка параметров
@@ -604,7 +597,6 @@ Windows Security	Безопасность Windows
 Windows Update	Центр обновления Windows
 Windows accent colour	Акцентный цвет Windows
 Windows asks for your permission once	Windows запросит разрешение один раз
-Windows asks once; goat then restarts	Windows спросит один раз, затем goat перезапустится
 Windows behind don't show through; music colours still do	Окна позади не просвечивают, а цвета музыки — да
 Windows can't read that picture	Windows не удается прочитать это изображение
 Windows couldn't join {}	Windows не удалось подключиться к {}
@@ -612,7 +604,6 @@ Windows couldn't list Wi-Fi networks	Windows не удалось получит�
 Windows couldn't switch the display mode	Windows не удалось переключить режим отображения
 Windows didn't allow it just now	Windows сейчас не разрешила это
 Windows didn't change the mobile hotspot	Windows не изменила мобильный хот-спот
-Windows didn't take the certificate	Windows не приняла сертификат
 Windows didn't take the picture	Windows не приняла изображение
 Windows didn't turn {} on	Не удалось включить: {}
 Windows features	Компоненты Windows

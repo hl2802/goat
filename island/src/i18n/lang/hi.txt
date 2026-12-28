@@ -327,7 +327,6 @@ Not converted	कन्वर्ट नहीं हुआ
 Not converted: {}	कन्वर्ट नहीं हुआ: {}
 Not converted: {} and {} more	कन्वर्ट नहीं हुए: {} और {} अन्य
 Not read yet	अभी पढ़ा नहीं गया
-Not set up	सेट अप नहीं है
 Not saved. goat can't write to its folder: {}	सहेजा नहीं गया। goat अपने फ़ोल्डर में नहीं लिख सकता: {}
 Not saved. There is a mistake in config.toml.	सहेजा नहीं गया। config.toml में गलती है।
 Not supported on this Windows build	इस Windows बिल्ड पर समर्थित नहीं
@@ -342,9 +341,7 @@ Nothing playing	कुछ नहीं चल रहा
 Notification access is off	सूचना पहुँच बंद है
 Notifications	सूचनाएँ
 Notifications aren't set up: {}. You can do it later in the Notifications tab.	सूचनाएँ सेट अप नहीं हैं: {}। आप इसे बाद में सूचनाएँ टैब में कर सकते हैं।
-Notifications couldn't be set up: {}	सूचनाएँ सेट अप नहीं की जा सकीं: {}
 Notifications in the island	आइलैंड में सूचनाएँ
-Notifications need your permission	सूचनाओं के लिए आपकी अनुमति चाहिए
 Notifications: not set up yet: see the Notifications tab	सूचनाएँ: अभी सेट अप नहीं: सूचनाएँ टैब देखें
 Notifications: set up	सूचनाएँ: सेट अप हैं
 Ocean	समुद्र
@@ -386,7 +383,6 @@ Paste link	लिंक पेस्ट करें
 Paste on click	क्लिक पर पेस्ट करें
 Pause notch	नॉच रोकें
 Paused	रुका हुआ
-Permission wasn't given	अनुमति नहीं दी गई
 Photos	फ़ोटो
 Pick an area or a window, from any app	किसी भी ऐप से क्षेत्र या विंडो चुनें
 Pin to taskbar	टास्कबार पर पिन करें
@@ -432,7 +428,6 @@ Same as Windows	Windows के समान
 Saved as {}	{} के रूप में सहेजा गया
 Saved just now	अभी सहेजा गया
 Saved {} ago	{} पहले सहेजा गया
-Say Yes when Windows asks	Windows पूछे तो हाँ चुनें
 Screen	स्क्रीन
 Screen time	स्क्रीन टाइम
 Screens	स्क्रीन
@@ -446,8 +441,6 @@ Search the web for “{}”	वेब पर “{}” खोजें
 Second screen only	केवल दूसरी स्क्रीन
 Secured	सुरक्षित
 Select all	सभी चुनें
-Set up	सेट अप करें
-Setting up	सेट अप हो रहा है
 Settings	सेटिंग्स
 Settings and clipboard history live here	सेटिंग्स और क्लिपबोर्ड इतिहास यहाँ रहते हैं
 Settings error	सेटिंग्स त्रुटि
@@ -604,7 +597,6 @@ Windows Security	Windows सुरक्षा
 Windows Update	Windows अपडेट
 Windows accent colour	Windows का एक्सेंट रंग
 Windows asks for your permission once	Windows एक बार आपकी अनुमति माँगता है
-Windows asks once; goat then restarts	Windows एक बार पूछता है; फिर goat पुनः प्रारंभ होता है
 Windows behind don't show through; music colours still do	पीछे की विंडो नहीं झलकतीं; संगीत के रंग फिर भी दिखते हैं
 Windows can't read that picture	Windows वह चित्र नहीं पढ़ सकता
 Windows couldn't join {}	Windows {} से कनेक्ट नहीं हो सका
@@ -612,7 +604,6 @@ Windows couldn't list Wi-Fi networks	Windows Wi-Fi नेटवर्क की 
 Windows couldn't switch the display mode	Windows डिस्प्ले मोड नहीं बदल सका
 Windows didn't allow it just now	Windows ने अभी इसकी अनुमति नहीं दी
 Windows didn't change the mobile hotspot	Windows ने मोबाइल हॉटस्पॉट नहीं बदला
-Windows didn't take the certificate	Windows ने प्रमाणपत्र स्वीकार नहीं किया
 Windows didn't take the picture	Windows ने चित्र स्वीकार नहीं किया
 Windows didn't turn {} on	Windows ने {} चालू नहीं किया
 Windows features	Windows सुविधाएँ

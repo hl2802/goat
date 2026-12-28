@@ -18,7 +18,6 @@ use crate::i18n::tr;
 use crate::layout::RectF;
 use crate::panels::{Ctx, Panel, PanelId, StripIndicator};
 use crate::popups::PopupKind;
-use crate::setup::identity::{self, Outcome};
 use crate::ui::hit::{Action, HitRegion};
 use crate::ui::painter::{Align, Painter, TextStyle};
 
@@ -47,8 +46,6 @@ pub enum NotifAction {
     ToggleDnd,
     /// Never pop up this item's app again.
     Mute(u32),
-    /// Get the identity Windows asks for.
-    SetUp,
 }
 
 /// Where the panel stands with Windows.
@@ -56,8 +53,6 @@ pub enum NotifAction {
 enum Access {
     /// The exe has no package identity yet.
     NoIdentity,
-    /// It is getting one.
-    SettingUp,
     Waiting,
     Denied,
     Allowed,
@@ -419,20 +414,7 @@ impl Panel for NotifPanel {
         self.cards.clear();
         match self.access {
             Access::NoIdentity => {
-                self.draw_message(p, RectF { h: area.h - 40.0, ..area }, tr("Notifications need your permission"), tr("Windows asks once; goat then restarts"));
-                let accent = p.theme.accent;
-                let ink = Rgba(0x10, 0x10, 0x12, 0xFF);
-                let st = TextStyle { size: 12.5, weight: 700, color: ink, align: Align::Center, ..TextStyle::default() };
-                let label = tr("Set up");
-                let bw = (p.text_width(label, &st).ceil() + 28.0).max(92.0);
-                let b = RectF { x: area.x + (area.w - bw) / 2.0, y: area.y + area.h / 2.0 + 24.0, w: bw, h: 30.0 };
-                p.round_rect(b, 15.0, accent);
-                p.text(label, b, &st);
-                hits.push(HitRegion { rect: b, action: Action::Notif(NotifAction::SetUp), drag: false });
-                return;
-            }
-            Access::SettingUp => {
-                return self.draw_message(p, area, tr("Setting up"), tr("Say Yes when Windows asks"));
+                return self.draw_message(p, area, tr("Notification access is off"), tr("Requires a signed goat package"));
             }
             Access::Denied => {
                 return self.draw_message(p, area, tr("Notification access is off"), tr("Allow it in Windows Settings › Privacy & security › Notifications"));
@@ -482,14 +464,6 @@ impl Panel for NotifPanel {
                     crate::log::debug(&format!("mute failed: {e}"));
                 }
             }
-            NotifAction::SetUp => {
-                self.access = Access::SettingUp;
-                let tx = ctx.tx.clone();
-                crate::net::spawn("identity", move || {
-                    let exe = std::env::current_exe().unwrap_or_default();
-                    tx.send(AppEvent::Identity(identity::set_up(&exe)));
-                });
-            }
             NotifAction::ToggleDnd => {
                 let target = !self.dnd;
                 self.dnd = target;
@@ -527,10 +501,6 @@ impl Panel for NotifPanel {
             AppEvent::NotificationAccess(ok) => {
                 self.access = if *ok { Access::Allowed } else { Access::Denied };
                 self.refresh_dnd();
-                true
-            }
-            AppEvent::Identity(how) if *how != Outcome::Done => {
-                self.access = Access::NoIdentity;
                 true
             }
             AppEvent::Notifications(items) if ctx.cfg.notifications.enabled => {

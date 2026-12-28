@@ -22,10 +22,10 @@ use crate::events::WM_APP_QUIT;
 use crate::log;
 use crate::window::overlay::CLASS_NAME;
 
-pub const EXE: &str = "pixelperch.exe";
-const NEW: &str = "pixelperch.new";
+pub const EXE: &str = "goat.exe";
+const NEW: &str = "goat.new";
 /// What an update took the place of.
-const OLD: &str = "pixelperch.old";
+const OLD: &str = "goat.old";
 const NAME: &str = "goat";
 /// How Windows' list of apps knows it.
 const APPS_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\goat");
@@ -186,7 +186,7 @@ pub fn install(dir: &Path, notifications: bool) -> Result<Option<Outcome>, Strin
     if let Err(e) = shortcut(dir) {
         log::debug(&format!("setup: no shortcut: {e}"));
     }
-    let known = notifications.then(|| identity::register(dir, true));
+    let known = notifications.then(|| Outcome::Failed("A signed goat package is required.".into()));
     start(dir)?;
     Ok(known)
 }
@@ -205,7 +205,6 @@ pub fn update(dir: &Path) -> Result<(), String> {
         if installed().is_some_and(|d| d == dir) {
             let _ = list(dir, program.len()).inspect_err(|e| log::debug(&format!("setup: {e}")));
         }
-        identity::refresh(dir);
         Ok(())
     });
     start(dir)?;
@@ -243,7 +242,6 @@ fn list(dir: &Path, size: usize) -> windows::core::Result<()> {
     write("DisplayIcon", &exe.to_string_lossy())?;
     write("InstallLocation", &dir.to_string_lossy())?;
     write("UninstallString", &format!("\"{}\" {}", exe.display(), super::UNINSTALL))?;
-    write("URLInfoAbout", crate::update::PAGE)?;
     write_number("EstimatedSize", (size / 1024) as u32)?;
     write_number("NoModify", 1)?;
     write_number("NoRepair", 1)
@@ -327,7 +325,6 @@ pub fn uninstall(dir: &Path, data: bool) -> Result<(), String> {
         let _ = start(dir);
         return Err(trf("goat is still in use: {}", &[&e]));
     }
-    identity::unregister();
     if let Err(e) = crate::autostart::remove() {
         log::debug(&format!("setup: {e}"));
     }
@@ -399,7 +396,7 @@ mod tests {
     fn it_gets_a_folder_of_its_own() {
         assert_eq!(folder_in(Path::new(r"D:\Apps")), Path::new(r"D:\Apps\goat"));
         assert_eq!(folder_in(Path::new(r"D:\")), Path::new(r"D:\goat"));
-        assert_eq!(folder_in(Path::new(r"D:\Apps\pixelperch")), Path::new(r"D:\Apps\pixelperch"));
+        assert_eq!(folder_in(Path::new(r"D:\Apps\goat")), Path::new(r"D:\Apps\goat"));
         let d = folder("own");
         std::fs::write(d.join(EXE), "x").unwrap();
         assert_eq!(folder_in(&d), d);

@@ -327,7 +327,6 @@ Not converted	Non converti
 Not converted: {}	Non converti : {}
 Not converted: {} and {} more	Non convertis : {} et {} autres
 Not read yet	Pas encore lu
-Not set up	Non configuré
 Not saved. goat can't write to its folder: {}	Non enregistré. goat ne peut pas écrire dans son dossier : {}
 Not saved. There is a mistake in config.toml.	Non enregistré. Il y a une erreur dans config.toml.
 Not supported on this Windows build	Non pris en charge sur cette build de Windows
@@ -342,9 +341,7 @@ Nothing playing	Aucune lecture
 Notification access is off	L'accès aux notifications est désactivé
 Notifications	Notifications
 Notifications aren't set up: {}. You can do it later in the Notifications tab.	Notifications non configurées : {}. Vous pourrez le faire plus tard dans l'onglet Notifications.
-Notifications couldn't be set up: {}	Impossible de configurer les notifications : {}
 Notifications in the island	Notifications dans l'îlot
-Notifications need your permission	Les notifications nécessitent votre autorisation
 Notifications: not set up yet: see the Notifications tab	Notifications : pas encore configurées, voir l'onglet Notifications
 Notifications: set up	Notifications : configurées
 Ocean	Océan
@@ -386,7 +383,6 @@ Paste link	Coller le lien
 Paste on click	Coller au clic
 Pause notch	Suspendre l'encoche
 Paused	En pause
-Permission wasn't given	Autorisation refusée
 Photos	Photos
 Pick an area or a window, from any app	Choisissez une zone ou une fenêtre, depuis n'importe quelle application
 Pin to taskbar	Épingler à la barre des tâches
@@ -432,7 +428,6 @@ Same as Windows	Comme Windows
 Saved as {}	Enregistré sous {}
 Saved just now	Enregistré à l'instant
 Saved {} ago	Enregistré il y a {}
-Say Yes when Windows asks	Répondez Oui quand Windows le demande
 Screen	Écran
 Screen time	Temps d'écran
 Screens	Écrans
@@ -446,8 +441,6 @@ Search the web for “{}”	Rechercher « {} » sur le web
 Second screen only	Deuxième écran uniquement
 Secured	Sécurisé
 Select all	Tout sélectionner
-Set up	Configurer
-Setting up	Configuration
 Settings	Paramètres
 Settings and clipboard history live here	Les paramètres et l'historique du Presse-papiers sont stockés ici
 Settings error	Erreur de paramètres
@@ -604,7 +597,6 @@ Windows Security	Sécurité Windows
 Windows Update	Windows Update
 Windows accent colour	Couleur d'accentuation de Windows
 Windows asks for your permission once	Windows vous demande l'autorisation une seule fois
-Windows asks once; goat then restarts	Windows demande une fois ; goat redémarre ensuite
 Windows behind don't show through; music colours still do	Les fenêtres derrière ne transparaissent pas ; les couleurs de la musique, si
 Windows can't read that picture	Windows ne peut pas lire cette image
 Windows couldn't join {}	Windows n'a pas pu se connecter à {}
@@ -612,7 +604,6 @@ Windows couldn't list Wi-Fi networks	Windows n'a pas pu lister les réseaux Wi-F
 Windows couldn't switch the display mode	Windows n'a pas pu changer le mode d'affichage
 Windows didn't allow it just now	Windows ne l'a pas autorisé pour l'instant
 Windows didn't change the mobile hotspot	Windows n'a pas modifié le point d'accès mobile
-Windows didn't take the certificate	Windows n'a pas accepté le certificat
 Windows didn't take the picture	Windows n'a pas accepté l'image
 Windows didn't turn {} on	Windows n'a pas activé {}
 Windows features	Fonctionnalités de Windows

@@ -200,7 +200,7 @@ fn rows(l: &mut List, p: Page) {
     let cfg = &st.cfg;
     match p {
         Page::General => {
-            l.button("Dynamic Island", "Goat", tr("Settings"), Act::IslandSettings);
+            l.button("Dynamic Island", "goat", tr("Settings"), Act::IslandSettings);
             l.section(tr("Basics"));
             let all = goat_core::i18n::locales();
             let label = goat_core::i18n::find(&cfg.general.language).map_or(tr("Auto"), |l| l.name());

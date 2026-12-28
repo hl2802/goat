@@ -327,7 +327,6 @@ Not converted	Não convertido
 Not converted: {}	Não convertido: {}
 Not converted: {} and {} more	Não convertidos: {} e mais {}
 Not read yet	Ainda não lido
-Not set up	Não configurado
 Not saved. goat can't write to its folder: {}	Não foi salvo. O goat não consegue gravar na pasta dele: {}
 Not saved. There is a mistake in config.toml.	Não foi salvo. Há um erro no config.toml.
 Not supported on this Windows build	Sem suporte nesta versão do Windows
@@ -342,9 +341,7 @@ Nothing playing	Nada tocando
 Notification access is off	O acesso às notificações está desativado
 Notifications	Notificações
 Notifications aren't set up: {}. You can do it later in the Notifications tab.	Notificações não configuradas: {}. Você pode fazer isso depois na guia Notificações.
-Notifications couldn't be set up: {}	Não foi possível configurar as notificações: {}
 Notifications in the island	Notificações na ilha
-Notifications need your permission	As notificações precisam da sua permissão
 Notifications: not set up yet: see the Notifications tab	Notificações: ainda não configuradas: veja a guia Notificações
 Notifications: set up	Notificações: configuradas
 Ocean	Oceano
@@ -386,7 +383,6 @@ Paste link	Colar link
 Paste on click	Colar ao clicar
 Pause notch	Pausar notch
 Paused	Pausado
-Permission wasn't given	A permissão não foi concedida
 Photos	Fotos
 Pick an area or a window, from any app	Escolha uma área ou janela, em qualquer aplicativo
 Pin to taskbar	Fixar na barra de tarefas
@@ -432,7 +428,6 @@ Same as Windows	Igual ao Windows
 Saved as {}	Salvo como {}
 Saved just now	Salvo agora mesmo
 Saved {} ago	Salvo há {}
-Say Yes when Windows asks	Diga Sim quando o Windows perguntar
 Screen	Tela
 Screen time	Tempo de tela
 Screens	Telas
@@ -446,8 +441,6 @@ Search the web for “{}”	Pesquisar “{}” na web
 Second screen only	Somente segunda tela
 Secured	Protegida
 Select all	Selecionar tudo
-Set up	Configurar
-Setting up	Configurando
 Settings	Configurações
 Settings and clipboard history live here	As configurações e o histórico da área de transferência ficam aqui
 Settings error	Erro nas configurações
@@ -604,7 +597,6 @@ Windows Security	Segurança do Windows
 Windows Update	Windows Update
 Windows accent colour	Cor de destaque do Windows
 Windows asks for your permission once	O Windows pede sua permissão uma vez
-Windows asks once; goat then restarts	O Windows pergunta uma vez; depois o goat reinicia
 Windows behind don't show through; music colours still do	As janelas atrás não aparecem; as cores da música, sim
 Windows can't read that picture	O Windows não consegue ler essa imagem
 Windows couldn't join {}	O Windows não conseguiu se conectar a {}
@@ -612,7 +604,6 @@ Windows couldn't list Wi-Fi networks	O Windows não conseguiu listar as redes Wi
 Windows couldn't switch the display mode	O Windows não conseguiu trocar o modo de exibição
 Windows didn't allow it just now	O Windows não permitiu agora
 Windows didn't change the mobile hotspot	O Windows não alterou o hotspot móvel
-Windows didn't take the certificate	O Windows não aceitou o certificado
 Windows didn't take the picture	O Windows não aceitou a imagem
 Windows didn't turn {} on	O Windows não ativou {}
 Windows features	Recursos do Windows

@@ -21,10 +21,6 @@ pub const INSTALL_TO: &str = "--install-to";
 pub const UNINSTALL: &str = "--uninstall";
 /// The same, as a copy outside the folder that follows.
 pub const UNINSTALL_FROM: &str = "--uninstall-from";
-/// As an administrator: the certificate for notifications.
-pub const TRUST: &str = "--trust";
-pub const UNTRUST: &str = "--untrust";
-
 #[derive(Debug, PartialEq)]
 pub enum Job {
     Install,
@@ -32,7 +28,6 @@ pub enum Job {
     Update(PathBuf),
     Uninstall,
     UninstallFrom(PathBuf),
-    Trust(bool),
 }
 
 /// What this start is for; None: it is the app. `args` without the program.
@@ -46,8 +41,6 @@ pub fn job(exe: &Path, args: &[String]) -> Option<Job> {
         Some(INSTALL_TO) => folder().map(Job::InstallTo),
         Some(UNINSTALL) => Some(Job::Uninstall),
         Some(UNINSTALL_FROM) => folder().map(Job::UninstallFrom),
-        Some(TRUST) => Some(Job::Trust(true)),
-        Some(UNTRUST) => Some(Job::Trust(false)),
         Some(_) => None,
         // Browsers add a number to a second download's name.
         None => exe.file_stem().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("setup")).then_some(Job::Install),
@@ -72,7 +65,6 @@ pub fn run(job: Job) -> i32 {
         Job::InstallTo(dir) => install::install(&dir, false).map(|_| ()),
         Job::Update(dir) => install::update(&dir),
         Job::Uninstall => install::leave_and_uninstall(),
-        Job::Trust(on) => identity::trust(on).map_err(|e| e.to_string()),
     };
     match done {
         Ok(()) => 0,
@@ -95,9 +87,9 @@ mod tests {
     #[cfg_attr(feature = "store", ignore = "the Store sets it up")]
     fn the_download_installs_and_the_copy_is_the_app() {
         assert_eq!(asked(r"C:\D\goat-Setup.exe", &[]), Some(Job::Install));
-        assert_eq!(asked(r"C:\D\pixelperch-setup (2).exe", &[]), Some(Job::Install));
-        assert_eq!(asked(r"C:\Setup\pixelperch.exe", &[]), None);
-        assert_eq!(asked(r"C:\P\pixelperch.exe", &["--settings"]), None);
+        assert_eq!(asked(r"C:\D\goat-setup (2).exe", &[]), Some(Job::Install));
+        assert_eq!(asked(r"C:\Setup\goat.exe", &[]), None);
+        assert_eq!(asked(r"C:\P\goat.exe", &["--settings"]), None);
     }
 
     #[test]
@@ -106,6 +98,6 @@ mod tests {
         assert_eq!(asked(r"C:\T\goat-Setup.exe", &[UPDATE, r"D:\P"]), Some(Job::Update(r"D:\P".into())));
         assert_eq!(asked(r"C:\T\goat-Setup.exe", &[UPDATE]), None);
         assert_eq!(asked(r"C:\T\goat-Setup.exe", &[UNINSTALL_FROM, "P"]), None);
-        assert_eq!(asked(r"C:\T\goat-Setup.exe", &[TRUST]), Some(Job::Trust(true)));
+        assert_eq!(asked(r"C:\T\goat-Setup.exe", &["--trust"]), None);
     }
 }

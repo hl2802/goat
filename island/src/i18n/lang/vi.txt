@@ -329,7 +329,6 @@ Not converted	Chưa chuyển đổi
 Not converted: {}	Chưa chuyển đổi: {}
 Not converted: {} and {} more	Chưa chuyển đổi: {} và {} tệp khác
 Not read yet	Chưa đọc
-Not set up	Chưa thiết lập
 Not saved. goat can't write to its folder: {}	Chưa lưu. goat không thể ghi vào thư mục của nó: {}
 Not saved. There is a mistake in config.toml.	Chưa lưu. Có lỗi trong config.toml.
 Not supported on this Windows build	Không được hỗ trợ trên bản dựng Windows này
@@ -344,9 +343,7 @@ Nothing playing	Không có gì đang phát
 Notification access is off	Quyền truy cập thông báo đang tắt
 Notifications	Thông báo
 Notifications aren't set up: {}. You can do it later in the Notifications tab.	Thông báo chưa được thiết lập: {}. Bạn có thể làm sau trong tab Thông báo.
-Notifications couldn't be set up: {}	Không thể thiết lập thông báo: {}
 Notifications in the island	Thông báo trong island
-Notifications need your permission	Thông báo cần được bạn cho phép
 Notifications: not set up yet: see the Notifications tab	Thông báo: chưa thiết lập: xem tab Thông báo
 Notifications: set up	Thông báo: đã thiết lập
 Ocean	Đại dương
@@ -388,7 +385,6 @@ Paste link	Dán liên kết
 Paste on click	Dán khi nhấp
 Pause notch	Tạm dừng notch
 Paused	Đã tạm dừng
-Permission wasn't given	Chưa được cấp quyền
 Photos	Ảnh
 Pick an area or a window, from any app	Chọn một vùng hoặc cửa sổ, từ bất kỳ ứng dụng nào
 Pin to taskbar	Ghim vào thanh tác vụ
@@ -434,7 +430,6 @@ Same as Windows	Giống Windows
 Saved as {}	Đã lưu thành {}
 Saved just now	Vừa lưu xong
 Saved {} ago	Đã lưu {} trước
-Say Yes when Windows asks	Chọn Có khi Windows hỏi
 Screen	Màn hình
 Screen time	Thời gian sử dụng
 Screens	Màn hình
@@ -448,8 +443,6 @@ Search the web for “{}”	Tìm “{}” trên web
 Second screen only	Chỉ màn hình thứ hai
 Secured	Có bảo mật
 Select all	Chọn tất cả
-Set up	Thiết lập
-Setting up	Đang thiết lập
 Settings	Cài đặt
 Settings and clipboard history live here	Cài đặt và lịch sử bảng nhớ tạm được lưu ở đây
 Settings error	Lỗi cài đặt
@@ -611,7 +604,6 @@ Windows Security	Bảo mật Windows
 Windows Update	Windows Update
 Windows accent colour	Màu nhấn của Windows
 Windows asks for your permission once	Windows chỉ xin phép bạn một lần
-Windows asks once; goat then restarts	Windows hỏi một lần; sau đó goat khởi động lại
 Windows behind don't show through; music colours still do	Ẩn các cửa sổ phía sau nhưng vẫn giữ màu theo nhạc
 Windows can't read that picture	Windows không đọc được ảnh đó
 Windows couldn't join {}	Windows không thể kết nối với {}
@@ -619,7 +611,6 @@ Windows couldn't list Wi-Fi networks	Windows không thể liệt kê các mạng
 Windows couldn't switch the display mode	Windows không thể chuyển chế độ hiển thị
 Windows didn't allow it just now	Windows vừa không cho phép điều đó
 Windows didn't change the mobile hotspot	Windows không thay đổi điểm phát sóng di động
-Windows didn't take the certificate	Windows không chấp nhận chứng chỉ
 Windows didn't take the picture	Windows không nhận ảnh
 Windows didn't turn {} on	Windows không bật {}
 Windows features	Tính năng Windows
@@ -747,7 +738,7 @@ Pop up when Windows' banners are off	Vẫn bật lên khi biểu ngữ của Win
 Turn off an app's banners in Windows to see it only here	Tắt biểu ngữ của một ứng dụng trong Windows để chỉ thấy nó ở đây
 Search on the dock	Tìm kiếm trên thanh dock
 Opens Windows' search	Mở tìm kiếm của Windows
-Support Rover1218	Ủng hộ goat
+Support Rover1218	Ủng hộ Rover1218
 Start on the dock	Start trên dock
 Off: it opens a new window, as on Windows' taskbar	Tắt: mở một cửa sổ mới, như trên thanh tác vụ của Windows
 Off: the Windows key still opens Start	Tắt: phím Windows vẫn mở Start
@@ -812,3 +803,4 @@ Pin lyrics over maximised windows	Ghim lời bài hát trên cửa sổ phóng t
 Keep closed-island lyrics visible instead of shrinking to a thin line	Đảo khi đóng vẫn hiển thị lời bài hát thay vì thu lại thành một đường mảnh
 Stay visible on notifications	Giữ hiển thị khi có thông báo
 With Auto-hide on: keep the dock out while an app has an unread notification or flashes	Khi bật Tự động ẩn: giữ thanh dock hiển thị trong khi một ứng dụng có thông báo chưa đọc hoặc nhấp nháy
+Requires a signed goat package	Cần gói goat có chữ ký số

@@ -1,6 +1,6 @@
-# Goat
+# goat
 
-Ứng dụng desktop cho Windows 11. Một tệp goat.exe chạy thanh tác vụ Smooth và cửa sổ Dynamic Island của PixelPerch trên cùng một luồng giao diện, dùng chung vòng lặp Windows và thiết bị Direct3D 11. Khi thay thanh tác vụ Windows, Goat vẫn chạy một tiến trình bảo vệ riêng để khôi phục thanh tác vụ nếu ứng dụng gặp sự cố.
+Ứng dụng desktop cho Windows 11. Một tệp goat.exe chạy thanh tác vụ và cửa sổ Dynamic Island trên cùng một luồng giao diện, dùng chung vòng lặp Windows và thiết bị Direct3D 11. Khi thay thanh tác vụ Windows, goat vẫn chạy một tiến trình bảo vệ riêng để khôi phục thanh tác vụ nếu ứng dụng gặp sự cố.
 
 ## Chạy trong PowerShell
 
@@ -15,7 +15,7 @@ Từ H:\HUONG\goat chạy một trong các lệnh sau.
 
 Dùng --try để giữ thanh tác vụ Windows. Thoát bằng --quit trước khi chuyển chế độ. Chạy không tham số để thay thanh tác vụ. Nếu cần khôi phục thanh tác vụ Windows sau sự cố, dùng --restore.
 
-Cấu hình chính nằm ở %LOCALAPPDATA%\Goat, cấu hình Island ở thư mục con Island. Dùng cài đặt của thanh chính để quản lý khởi động cùng Windows. Mở Settings → General → Dynamic Island để chỉnh Island. Mục Quit Goat ở Island đóng cả hai phần. Goat ẩn dock thứ hai và các tùy chọn khởi động, cập nhật riêng của Island. Hai phần vẫn lưu cài đặt riêng. Nếu mất thiết bị đồ họa, Goat có thể đóng và cần được mở lại.
+Cấu hình chính nằm ở %LOCALAPPDATA%\goat, cấu hình Island ở thư mục con Island. Dùng cài đặt của thanh chính để quản lý khởi động cùng Windows. Mở Settings → General → Dynamic Island để chỉnh Island. Mục Quit goat ở Island đóng cả hai phần. goat ẩn dock thứ hai và các tùy chọn khởi động, cập nhật riêng của Island. Hai phần vẫn lưu cài đặt riêng. Nếu mất thiết bị đồ họa, goat có thể đóng và cần được mở lại.
 
 ## Quyền riêng tư và kiểm tra bản chạy
 
@@ -34,11 +34,11 @@ cargo build --locked --profile fast --bin goat
 cargo test --locked --workspace --profile fast
 ```
 
-Bản vừa build nằm ở target\fast\goat.exe. Đóng Goat trước khi sao chép bản mới vào out. Các script cài đặt và phát hành trong pixelperch dành cho dự án gốc.
+Bản vừa build nằm ở target\fast\goat.exe. Đóng goat trước khi sao chép bản mới vào out. Các script cài đặt và phát hành trong island dành cho dự án gốc.
 
 ## Nguồn và giấy phép
 
-- [Smooth](https://github.com/fursonek/smooth/tree/f8599a83c7216d11eca02cb884f4af203839281f) 0.6.0, GPL-3.0-only. Xem [LICENSE](LICENSE) và [GOAT.md](GOAT.md).
-- [PixelPerch](https://github.com/Rover1218/PixelPerch/tree/d593700863bc7b14939ebeab5210da4be3ade865) 1.4.1, MIT, © 2026 Rover1218. Xem [giấy phép](island/LICENSE) và [tài liệu gốc](island/README.md).
+- [Mã nguồn thanh tác vụ](https://github.com/fursonek/smooth/tree/f8599a83c7216d11eca02cb884f4af203839281f) 0.6.0, GPL-3.0-only. Xem [LICENSE](LICENSE) và [GOAT.md](GOAT.md).
+- [Mã nguồn Island](https://github.com/Rover1218/PixelPerch/tree/d593700863bc7b14939ebeab5210da4be3ade865) 1.4.1, MIT, © 2026 Rover1218. Xem [giấy phép](island/LICENSE) và [tài liệu gốc](island/README.md).
 
-Bản tích hợp Goat dùng GPL-3.0-only. Giữ thông báo bản quyền và giấy phép của các thành phần khi phân phối. Goat dùng chung Cargo.lock, giữ hai phiên bản windows crate tương ứng và tắt tự cập nhật từ hai dự án gốc.
+Bản tích hợp goat dùng GPL-3.0-only. Giữ thông báo bản quyền và giấy phép của các thành phần khi phân phối. goat dùng chung Cargo.lock, giữ hai phiên bản windows crate tương ứng và tắt tự cập nhật từ hai dự án gốc.
