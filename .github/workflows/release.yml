@@ -1,18 +1,23 @@
-name: Release Candidate
+name: Release Candidate & SignPath Signing
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag matching Cargo.toml version (e.g. v0.6.1)'
+        description: 'Release tag matching Cargo.toml version (e.g. v0.6.0)'
         required: true
         type: string
+      publish_draft_release:
+        description: 'Create a draft GitHub Release after SignPath signing succeeds'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
-  build-candidate:
+  build-and-sign:
     runs-on: windows-2022
     environment: production-release
     timeout-minutes: 45
@@ -45,17 +50,118 @@ jobs:
           cargo clippy --workspace --locked -- -D warnings
           cargo test --workspace --locked --profile fast
           cargo build --locked --release --bin goat
+
+      - name: Verify unsigned PE metadata and SHA-256
+        shell: pwsh
+        run: |
           .\scripts\verify.ps1 -ExePath .\target\release\goat.exe
           $h = (Get-FileHash .\target\release\goat.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$h  goat.exe" | Out-File -FilePath .\target\release\SHA256SUMS.txt -Encoding ascii
 
-      - name: Upload release candidate bundle (unsigned until signing key configured)
+      - name: Upload unsigned build artifact
         uses: actions/upload-artifact@v4
+        id: upload-unsigned
         with:
-          name: GOAT-release-candidate-${{ inputs.tag }}-x64
+          name: GOAT-unsigned-${{ inputs.tag }}-x64
           retention-days: 30
           path: |
             target/release/goat.exe
             target/release/SHA256SUMS.txt
             LICENSE
             CHANGELOG.md
+
+      - name: Submit signing request to SignPath
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: ./signed-output
+
+      - name: Verify Authenticode signature, timestamp, and signed SHA-256
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $zip = Get-ChildItem -Path .\signed-output -Filter *.zip -Recurse -File | Select-Object -First 1
+          if ($zip) {
+            Expand-Archive -Path $zip.FullName -DestinationPath .\signed-extracted -Force
+            $signedExe = Get-ChildItem -Path .\signed-extracted -Filter goat.exe -Recurse -File | Select-Object -First 1
+          } else {
+            $signedExe = Get-ChildItem -Path .\signed-output -Filter goat.exe -Recurse -File | Select-Object -First 1
+          }
+
+          if (-not $signedExe) {
+            throw "Signed goat.exe not found in .\signed-output"
+          }
+
+          .\scripts\verify.ps1 -ExePath $signedExe.FullName
+
+          $sig = Get-AuthenticodeSignature -FilePath $signedExe.FullName
+          Write-Host "SIGNATURE_STATUS: $($sig.Status)"
+          Write-Host "SIGNER: $($sig.SignerCertificate.Subject)"
+          Write-Host "TIMESTAMP: $($sig.TimeStamperCertificate.Subject)"
+
+          if ($sig.Status -ne 'Valid') {
+            throw "Authenticode signature is not Valid: $($sig.Status) ($($sig.StatusMessage))"
+          }
+          if (-not $sig.TimeStamperCertificate) {
+            throw "Authenticode signature is missing a trusted timestamp"
+          }
+          if ($sig.SignerCertificate.Subject -notmatch 'SignPath Foundation') {
+            throw "Unexpected signer certificate subject: $($sig.SignerCertificate.Subject)"
+          }
+
+          New-Item -ItemType Directory -Path .\signed-bundle -Force | Out-Null
+          Copy-Item -Path $signedExe.FullName -Destination .\signed-bundle\goat.exe -Force
+          Copy-Item -Path .\LICENSE, .\CHANGELOG.md, .\CODE_SIGNING_POLICY.md -Destination .\signed-bundle\ -Force
+
+          $h = (Get-FileHash .\signed-bundle\goat.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$h  goat.exe" | Out-File -FilePath .\signed-bundle\SHA256SUMS.txt -Encoding ascii
+
+      - name: Upload signed release bundle
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: GOAT-signed-${{ inputs.tag }}-x64
+          retention-days: 30
+          path: |
+            signed-bundle/goat.exe
+            signed-bundle/SHA256SUMS.txt
+            signed-bundle/LICENSE
+            signed-bundle/CHANGELOG.md
+            signed-bundle/CODE_SIGNING_POLICY.md
+
+  publish-draft-release:
+    needs: build-and-sign
+    if: ${{ inputs.publish_draft_release && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+    runs-on: windows-2022
+    environment: production-release
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: GOAT-signed-${{ inputs.tag }}-x64
+          path: ./release-assets
+
+      - name: Create draft GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          gh release create "$env:INPUT_TAG" `
+            .\release-assets\goat.exe `
+            .\release-assets\SHA256SUMS.txt `
+            .\release-assets\CODE_SIGNING_POLICY.md `
+            --draft `
+            --title "goat $env:INPUT_TAG" `
+            --generate-notes
