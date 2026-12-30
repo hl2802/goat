@@ -7,6 +7,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::Time::*;
 use windows::Win32::UI::HiDpi::*;
@@ -297,6 +298,74 @@ pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub create_time: u64,
+    pub session_id: u32,
+}
+
+pub fn filetime_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+pub fn process_lived_secs(create_time: u64, now_unix: i64) -> i64 {
+    if create_time == 0 {
+        return 0;
+    }
+    let created_unix = (create_time / 10_000_000) as i64 - EPOCH;
+    (now_unix - created_unix).max(0)
+}
+
+pub fn current_session_id() -> Option<u32> {
+    let mut session_id = 0u32;
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id).ok()? };
+    Some(session_id)
+}
+
+pub fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let times_ok = GetProcessTimes(p, &mut created, &mut exited, &mut kernel, &mut user).is_ok();
+        let mut session_id = 0u32;
+        let session_ok = times_ok && ProcessIdToSessionId(pid, &mut session_id).is_ok();
+        let _ = CloseHandle(p);
+        if !session_ok {
+            return None;
+        }
+        let create_time = filetime_to_u64(created);
+        if create_time == 0 {
+            return None;
+        }
+        Some(ProcessIdentity { pid, create_time, session_id })
+    }
+}
+
+/// Opens a process handle only after verifying both `create_time` and `session_id` match
+/// while holding the process object handle open (eliminating PID reuse races).
+pub fn open_verified(id: ProcessIdentity, access: PROCESS_ACCESS_RIGHTS) -> Option<HANDLE> {
+    if id.pid == 0 || id.create_time == 0 {
+        return None;
+    }
+    unsafe {
+        let p = OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, false, id.pid).ok()?;
+        let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let times_ok = GetProcessTimes(p, &mut created, &mut exited, &mut kernel, &mut user).is_ok();
+        let mut session_id = 0u32;
+        let session_ok = times_ok && ProcessIdToSessionId(id.pid, &mut session_id).is_ok();
+        if session_ok && filetime_to_u64(created) == id.create_time && session_id == id.session_id {
+            Some(p)
+        } else {
+            let _ = CloseHandle(p);
+            None
+        }
+    }
+}
+
 pub fn process_path(pid: u32) -> Option<String> {
     unsafe {
         let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -407,5 +476,42 @@ mod tests {
     #[test]
     fn sums() {
         assert_eq!(super::sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+    #[test]
+    fn process_identity_and_open_verified_check_create_time_and_session() {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{GetCurrentProcessId, PROCESS_QUERY_LIMITED_INFORMATION};
+        let pid = unsafe { GetCurrentProcessId() };
+        let id = super::process_identity(pid).expect("current process identity");
+        assert_eq!(id.pid, pid);
+        assert_ne!(id.create_time, 0);
+        assert_eq!(Some(id.session_id), super::current_session_id());
+
+        let handle = super::open_verified(id, PROCESS_QUERY_LIMITED_INFORMATION).expect("verified handle");
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+
+        // PID reuse (wrong create_time) must be rejected.
+        let wrong_ct = super::ProcessIdentity { create_time: id.create_time ^ 1, ..id };
+        assert!(super::open_verified(wrong_ct, PROCESS_QUERY_LIMITED_INFORMATION).is_none());
+
+        // Session mismatch must be rejected.
+        let wrong_session = super::ProcessIdentity { session_id: id.session_id.wrapping_add(1), ..id };
+        assert!(super::open_verified(wrong_session, PROCESS_QUERY_LIMITED_INFORMATION).is_none());
+
+        // Zero PID or zero create_time must fail closed.
+        assert!(super::process_identity(0).is_none());
+        assert!(super::open_verified(super::ProcessIdentity { pid: 0, create_time: 1, session_id: 0 }, PROCESS_QUERY_LIMITED_INFORMATION).is_none());
+        assert!(super::open_verified(super::ProcessIdentity { pid, create_time: 0, session_id: id.session_id }, PROCESS_QUERY_LIMITED_INFORMATION).is_none());
+    }
+    #[test]
+    fn process_lived_secs_computes_from_filetime() {
+        let now = 1_700_000_000i64;
+        let started_unix = now - 95;
+        let ft = ((started_unix + super::EPOCH) as u64) * 10_000_000;
+        assert_eq!(super::process_lived_secs(ft, now), 95);
+        assert_eq!(super::process_lived_secs(0, now), 0);
+        assert_eq!(super::process_lived_secs(ft + 1_200_000_000, now), 0);
     }
 }

@@ -340,27 +340,158 @@ pub fn resize(h: isize, up: bool) {
         }
     }
 }
-pub fn close(h: isize) {
+pub fn is_window_alive(h: isize) -> bool {
+    h != 0 && unsafe { IsWindow(Some(hwnd(h))).as_bool() }
+}
+
+/// Politely asks a window to close (`WM_SYSCOMMAND(SC_CLOSE)`, falling back to `WM_CLOSE` if posting fails).
+/// Enforces `ProcessActionPolicy` first and never escalates silently to `TerminateProcess`.
+pub fn close(h: isize) -> bool {
+    if !is_window_alive(h) {
+        return false;
+    }
+    let w = hwnd(h);
+    let mut owner_pid = pid(w);
+    if !ProcessActionPolicy::allows_pid(owner_pid) {
+        return false;
+    }
+    if class(w) == "ApplicationFrameWindow" {
+        if let Ok(inner) = unsafe { FindWindowExW(Some(w), None, w!("Windows.UI.Core.CoreWindow"), None) } {
+            let inner_pid = pid(inner);
+            if inner_pid != 0 && inner_pid != owner_pid && !ProcessActionPolicy::allows_pid(inner_pid) {
+                return false;
+            }
+            owner_pid = inner_pid;
+        }
+    }
+    if owner_pid == 0 {
+        return false;
+    }
     unsafe {
-        let _ = PostMessageW(Some(hwnd(h)), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+        PostMessageW(Some(w), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)).is_ok()
+            || PostMessageW(Some(w), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok()
     }
 }
 pub fn hung(h: isize) -> bool {
     unsafe { IsHungAppWindow(hwnd(h)).as_bool() }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessTarget {
+    pub pid: u32,
+    pub create_time: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessDeny {
+    SystemPid,
+    ShellProcess,
+    CriticalExe,
+    ElevatedTarget,
+    IdentityMismatch,
+}
+
+pub const CRITICAL_SYSTEM_EXES: &[&str] = &[
+    "csrss.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "services.exe",
+    "lsass.exe",
+    "smss.exe",
+    "dwm.exe",
+    "explorer.exe",
+];
+
+pub fn is_critical_exe(exe_or_name: &str) -> bool {
+    let name = std::path::Path::new(exe_or_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(exe_or_name);
+    CRITICAL_SYSTEM_EXES.iter().any(|c| name.eq_ignore_ascii_case(c))
+}
+
+pub struct ProcessActionPolicy;
+
+impl ProcessActionPolicy {
+    pub fn evaluate(
+        target: ProcessTarget,
+        self_elevated: bool,
+        target_elevated: bool,
+        exe_name: &str,
+        is_shell_proc: bool,
+        is_critical: bool,
+    ) -> std::result::Result<(), ProcessDeny> {
+        if target.pid == 0 || target.pid == 4 {
+            return Err(ProcessDeny::SystemPid);
+        }
+        if target.create_time == 0 {
+            return Err(ProcessDeny::IdentityMismatch);
+        }
+        if is_shell_proc {
+            return Err(ProcessDeny::ShellProcess);
+        }
+        if is_critical || is_critical_exe(exe_name) {
+            return Err(ProcessDeny::CriticalExe);
+        }
+        if target_elevated && !self_elevated {
+            return Err(ProcessDeny::ElevatedTarget);
+        }
+        Ok(())
+    }
+
+    pub fn allows_identity(identity: crate::util::ProcessIdentity) -> bool {
+        let self_elevated = elevated(unsafe { GetCurrentProcessId() });
+        let target_elevated = elevated(identity.pid);
+        let exe_name = process_path(identity.pid).unwrap_or_default();
+        let target = ProcessTarget { pid: identity.pid, create_time: identity.create_time };
+        Self::evaluate(target, self_elevated, target_elevated, &exe_name, is_shell(identity.pid), false).is_ok()
+    }
+
+    pub fn allows_pid(pid: u32) -> bool {
+        let Some(identity) = crate::util::process_identity(pid) else {
+            return false;
+        };
+        Self::allows_identity(identity)
+    }
+}
+
 /// The process that draws the desktop.
 pub fn is_shell(pid: u32) -> bool {
     let mut p = 0;
     unsafe { GetWindowThreadProcessId(GetShellWindow(), Some(&mut p)) };
     pid == 0 || pid == p
 }
-/// End a program, but never the desktop.
+/// End a program safely, enforcing `ProcessActionPolicy` and verifying `ProcessIdentity`.
 pub fn end_task(pid: u32) -> bool {
-    !is_shell(pid) && end(pid)
+    let Some(id) = crate::util::process_identity(pid) else { return false };
+    end_verified(id)
 }
-pub fn end(pid: u32) -> bool {
+/// End a specific process instance after verifying policy and `ProcessIdentity` (`open_verified`).
+pub fn end_verified(id: crate::util::ProcessIdentity) -> bool {
+    if !ProcessActionPolicy::allows_identity(id) {
+        return false;
+    }
     unsafe {
-        let Ok(p) = OpenProcess(PROCESS_TERMINATE, false, pid) else { return false };
+        let Some(p) = crate::util::open_verified(id, PROCESS_TERMINATE) else { return false };
+        let r = TerminateProcess(p, 1).is_ok();
+        let _ = CloseHandle(p);
+        r
+    }
+}
+/// Terminates a verified process (allows explicit `RestartExplorer` while still denying PID 0/4,
+/// non-explorer critical system processes, and PID reuse).
+pub fn end(pid: u32) -> bool {
+    if pid == 0 || pid == 4 {
+        return false;
+    }
+    let Some(id) = crate::util::process_identity(pid) else { return false };
+    let exe = process_path(pid).unwrap_or_default();
+    let file = std::path::Path::new(&exe).file_name().and_then(|s| s.to_str()).unwrap_or(&exe);
+    if is_critical_exe(file) && !file.eq_ignore_ascii_case("explorer.exe") {
+        return false;
+    }
+    unsafe {
+        let Some(p) = crate::util::open_verified(id, PROCESS_TERMINATE) else { return false };
         let r = TerminateProcess(p, 1).is_ok();
         let _ = CloseHandle(p);
         r
@@ -731,5 +862,46 @@ mod tests {
         assert!(!is_shell_overlay("CabinetWClass", r"C:\Windows\explorer.exe"));
         assert!(!is_shell_overlay("Chrome_WidgetWin_1", r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
         assert!(!is_shell_overlay("GLFW30", r"C:\Program Files\Java\bin\javaw.exe"));
+    }
+    #[test]
+    fn process_action_policy_denies_system_critical_elevated_and_identity_mismatch() {
+        let normal = ProcessTarget { pid: 1234, create_time: 999 };
+        assert_eq!(ProcessActionPolicy::evaluate(ProcessTarget { pid: 0, create_time: 999 }, true, false, "app.exe", false, false), Err(ProcessDeny::SystemPid));
+        assert_eq!(ProcessActionPolicy::evaluate(ProcessTarget { pid: 4, create_time: 999 }, true, false, "app.exe", false, false), Err(ProcessDeny::SystemPid));
+        assert_eq!(ProcessActionPolicy::evaluate(ProcessTarget { pid: 1234, create_time: 0 }, true, false, "app.exe", false, false), Err(ProcessDeny::IdentityMismatch));
+        assert_eq!(ProcessActionPolicy::evaluate(normal, true, false, "app.exe", true, false), Err(ProcessDeny::ShellProcess));
+        assert_eq!(ProcessActionPolicy::evaluate(normal, true, false, "app.exe", false, true), Err(ProcessDeny::CriticalExe));
+
+        for critical in ["csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "smss.exe", "dwm.exe", "explorer.exe"] {
+            let full = format!(r"C:\Windows\System32\{}", critical.to_uppercase());
+            assert_eq!(ProcessActionPolicy::evaluate(normal, true, false, &full, false, false), Err(ProcessDeny::CriticalExe), "{critical}");
+        }
+
+        // Elevated target denied when GOAT is un-elevated, allowed when GOAT is elevated.
+        assert_eq!(ProcessActionPolicy::evaluate(normal, false, true, r"C:\Program Files\App\app.exe", false, false), Err(ProcessDeny::ElevatedTarget));
+        assert_eq!(ProcessActionPolicy::evaluate(normal, true, true, r"C:\Program Files\App\app.exe", false, false), Ok(()));
+        assert_eq!(ProcessActionPolicy::evaluate(normal, false, false, r"C:\Program Files\App\app.exe", false, false), Ok(()));
+
+        // PID reuse mismatch in end_verified must fail closed without touching the process.
+        let pid = unsafe { GetCurrentProcessId() };
+        let mut id = crate::util::process_identity(pid).unwrap();
+        id.create_time ^= 1;
+        assert!(!end_verified(id));
+    }
+    #[test]
+    fn is_window_alive_and_polite_close_reject_invalid_and_shell_windows() {
+        assert!(!is_window_alive(0));
+        let shell = unsafe { id(GetShellWindow()) };
+        if shell != 0 {
+            assert!(!close(shell), "shell window must be denied by ProcessActionPolicy");
+        }
+        unsafe {
+            let w = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("close test"), WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();
+            assert!(is_window_alive(id(w)));
+            assert!(close(id(w)));
+            DestroyWindow(w).unwrap();
+            assert!(!is_window_alive(id(w)));
+            assert!(!close(id(w)));
+        }
     }
 }

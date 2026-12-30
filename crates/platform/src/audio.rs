@@ -2,8 +2,11 @@
 #![allow(non_snake_case)] // for `IPolicyConfig`, whose names are not ours
 use crate::util::{process_path, take};
 use crate::Post;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use goat_core::hubs::{AppAudioSnapshot, AudioDeviceInfo, AudioSnapshot, SubscriberHub};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::core::*;
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
@@ -220,6 +223,453 @@ impl Ears {
     }
 }
 
+const AUDIO_HUB_QUEUE_CAP: usize = 64;
+
+enum AudioHubMsg {
+    User(Cmd),
+    Wake,
+    Stop,
+}
+
+/// Handle to the hub-backed audio controller worker with bounded queue and join deadline.
+pub struct AudioHubHandle {
+    tx: SyncSender<AudioHubMsg>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+    hub: SubscriberHub<AudioSnapshot>,
+    activity_id: Option<u64>,
+}
+
+impl AudioHubHandle {
+    pub fn send(&self, cmd: Cmd) -> bool {
+        match self.tx.try_send(AudioHubMsg::User(cmd)) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        *self.done.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn shutdown(mut self, deadline: Duration) -> bool {
+        if let Some(id) = self.activity_id.take() {
+            self.hub.remove_activity_listener(id);
+        }
+        self.hub.cancel();
+        let _ = self.tx.try_send(AudioHubMsg::Stop);
+        let (lock, cvar) = &*self.done;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cvar.wait_timeout_while(guard, deadline, |finished| !*finished).unwrap_or_else(|e| e.into_inner());
+        let finished = *guard;
+        drop(guard);
+        if finished {
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+        finished
+    }
+}
+
+impl Drop for AudioHubHandle {
+    fn drop(&mut self) {
+        if let Some(id) = self.activity_id.take() {
+            self.hub.remove_activity_listener(id);
+        }
+        let _ = self.tx.try_send(AudioHubMsg::Stop);
+    }
+}
+
+/// Handle to the hub-backed WASAPI loopback spectrum listener with explicit shutdown deadline.
+pub struct AudioLevelsHandle {
+    stop: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+    hub: SubscriberHub<AudioSnapshot>,
+}
+
+impl AudioLevelsHandle {
+    pub fn is_finished(&self) -> bool {
+        *self.done.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn shutdown(mut self, deadline: Duration) -> bool {
+        self.stop.store(true, Relaxed);
+        self.hub.cancel();
+        let (lock, cvar) = &*self.done;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cvar.wait_timeout_while(guard, deadline, |finished| !*finished).unwrap_or_else(|e| e.into_inner());
+        let finished = *guard;
+        drop(guard);
+        if finished {
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+        finished
+    }
+}
+
+impl Drop for AudioLevelsHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+    }
+}
+
+fn mic_levels(e: &IMMDeviceEnumerator) -> (f32, bool) {
+    unsafe {
+        let Ok(d) = e.GetDefaultAudioEndpoint(eCapture, eConsole) else { return (0.0, false) };
+        let Ok(v) = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else { return (0.0, false) };
+        (v.GetMasterVolumeLevelScalar().unwrap_or(0.0), v.GetMute().is_ok_and(|m| m.as_bool()))
+    }
+}
+
+fn apply_sound_to_snapshot(snap: &mut AudioSnapshot, sound: &Sound, mic: (f32, bool)) {
+    snap.master_volume = sound.volume;
+    snap.master_muted = sound.muted;
+    snap.mic_volume = mic.0;
+    snap.mic_muted = mic.1;
+    snap.active_device = sound.device.clone();
+    snap.devices = sound
+        .devices
+        .iter()
+        .map(|d| AudioDeviceInfo { id: d.id.clone(), name: d.name.clone(), headphones: d.headphones })
+        .collect();
+    snap.app_sessions = sound
+        .sessions
+        .iter()
+        .map(|s| AppAudioSnapshot {
+            exe: s.exe.clone(),
+            name: crate::util::file_stem(&s.exe),
+            volume: s.volume,
+            muted: s.muted,
+            playing: s.playing,
+            peak: 0.0,
+            pids: Vec::new(),
+        })
+        .collect();
+    *snap = std::mem::take(snap).bounded();
+}
+
+/// Starts a shared audio controller worker publishing into `hub` (and optionally `post`),
+/// suspending COM endpoint callbacks and session polling while `hub.subscriber_count() == 0`.
+pub fn start_with_hub(hub: SubscriberHub<AudioSnapshot>, post: Option<Post<Sound>>) -> AudioHubHandle {
+    let (tx, rx) = sync_channel::<AudioHubMsg>(AUDIO_HUB_QUEUE_CAP);
+    let own = tx.clone();
+    let wake_tx = tx.clone();
+    let activity_id = hub.on_activity(Arc::new(move |_| {
+        let _ = wake_tx.try_send(AudioHubMsg::Wake);
+    }));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_worker = Arc::clone(&done);
+    let hub_worker = hub.clone();
+
+    let thread = std::thread::Builder::new()
+        .name("sound-hub".into())
+        .stack_size(512 * 1024)
+        .spawn(move || unsafe {
+            struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    let (lock, cvar) = &*self.0;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cvar.notify_all();
+                }
+            }
+            let _done_guard = DoneGuard(done_worker);
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let Ok(e) = enumerator() else { return };
+            let refresh = || {
+                let own = own.clone();
+                Listener(Box::new(move || {
+                    let _ = own.try_send(AudioHubMsg::User(Cmd::Refresh));
+                }))
+            };
+            let on_volume: IAudioEndpointVolumeCallback = refresh().into();
+            let on_device: IMMNotificationClient = refresh().into();
+            let mut registered = false;
+            let mut open: Option<(IMMDevice, IAudioEndpointVolume, String)> = None;
+            let mut last = Sound::default();
+            let mut watch = false;
+            let mut next = Cmd::Refresh;
+            let mut kept = None;
+            loop {
+                if hub_worker.is_cancelled() {
+                    break;
+                }
+                if !hub_worker.is_active() {
+                    if let Some(o) = open.take() {
+                        let _ = o.1.UnregisterControlChangeNotify(&on_volume);
+                    }
+                    if registered {
+                        let _ = e.UnregisterEndpointNotificationCallback(&on_device);
+                        registered = false;
+                    }
+                    match rx.recv() {
+                        Ok(AudioHubMsg::Stop) | Err(_) => break,
+                        Ok(AudioHubMsg::Wake) => {
+                            next = Cmd::Refresh;
+                            continue;
+                        }
+                        Ok(AudioHubMsg::User(c)) => {
+                            next = c;
+                            // Still apply direct user commands (volume/mute/device) even if unsubscribed,
+                            // without polling devices/sessions.
+                            if !matches!(next, Cmd::Refresh | Cmd::Watch(_)) {
+                                if let Ok(d) = e.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+                                    if let Ok(v) = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                                    match &next {
+                                        Cmd::Volume(x) => {
+                                            let _ = v.SetMasterVolumeLevelScalar(x.clamp(0.0, 1.0), std::ptr::null());
+                                            let _ = v.SetMute(*x <= 0.001, std::ptr::null());
+                                        }
+                                        Cmd::Step(n) => {
+                                            let cur = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
+                                            let x = ((cur * 100.0).round() + *n as f32) / 100.0;
+                                            let _ = v.SetMasterVolumeLevelScalar(x.clamp(0.0, 1.0), std::ptr::null());
+                                            let _ = v.SetMute(x <= 0.001, std::ptr::null());
+                                        }
+                                        Cmd::ToggleMute => {
+                                            let m = v.GetMute().is_ok_and(|m| m.as_bool());
+                                            let _ = v.SetMute(!m, std::ptr::null());
+                                        }
+                                        _ => {}
+                                    }
+                                    }
+                                }
+                            } else if let Cmd::Watch(w) = next {
+                                watch = w;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if !registered {
+                    let _ = e.RegisterEndpointNotificationCallback(&on_device);
+                    registered = true;
+                }
+                let current = e.GetDefaultAudioEndpoint(eRender, eMultimedia).ok();
+                let id = current.as_ref().and_then(|d| d.GetId().ok()).map(take).unwrap_or_default();
+                if open.as_ref().map_or("", |o| o.2.as_str()) != id {
+                    if let Some(o) = open.take() {
+                        let _ = o.1.UnregisterControlChangeNotify(&on_volume);
+                    }
+                    if let Some(d) = current {
+                        if let Ok(v) = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                            let _ = v.RegisterControlChangeNotify(&on_volume);
+                            open = Some((d, v, id.clone()));
+                        }
+                    }
+                }
+                if let Some((d, v, _)) = &open {
+                    match &next {
+                        Cmd::Volume(x) => {
+                            let _ = v.SetMasterVolumeLevelScalar(x.clamp(0.0, 1.0), std::ptr::null());
+                            let _ = v.SetMute(*x <= 0.001, std::ptr::null());
+                        }
+                        Cmd::Step(n) => {
+                            let now = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
+                            let x = ((now * 100.0).round() + *n as f32) / 100.0;
+                            let _ = v.SetMasterVolumeLevelScalar(x.clamp(0.0, 1.0), std::ptr::null());
+                            let _ = v.SetMute(x <= 0.001, std::ptr::null());
+                        }
+                        Cmd::ToggleMute => {
+                            let m = v.GetMute().is_ok_and(|m| m.as_bool());
+                            let _ = v.SetMute(!m, std::ptr::null());
+                        }
+                        Cmd::Session(exe, x) => {
+                            for (_, s, _) in controls(d).unwrap_or_default().iter().filter(|c| c.2 == *exe) {
+                                let _ = s.SetMasterVolume(x.clamp(0.0, 1.0), std::ptr::null());
+                                let _ = s.SetMute(false, std::ptr::null());
+                            }
+                        }
+                        Cmd::SessionMute(exe, m) => {
+                            for (_, s, _) in controls(d).unwrap_or_default().iter().filter(|c| c.2 == *exe) {
+                                let _ = s.SetMute(*m, std::ptr::null());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                match &next {
+                    Cmd::Device(id) => {
+                        if let Ok(p) = CoCreateInstance::<_, IPolicyConfig>(&POLICY, None, CLSCTX_ALL) {
+                            let id = HSTRING::from(id);
+                            for role in [eConsole, eMultimedia, eCommunications] {
+                                let _ = p.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role).ok();
+                            }
+                        }
+                    }
+                    Cmd::Watch(w) => watch = *w,
+                    _ => {}
+                }
+                let mut now = Sound { device: id, devices: devices(&e).unwrap_or_default(), ..Default::default() };
+                if let Some((d, v, _)) = &open {
+                    now.volume = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
+                    now.muted = v.GetMute().is_ok_and(|m| m.as_bool());
+                    if watch {
+                        now.sessions = sessions(d);
+                    }
+                }
+                let mic = mic_levels(&e);
+                if now != last {
+                    last = now.clone();
+                    hub_worker.update(|cur| {
+                        let mut snap = cur.take().unwrap_or_default();
+                        let prev = snap.clone();
+                        apply_sound_to_snapshot(&mut snap, &now, mic);
+                        let changed = prev != snap;
+                        *cur = Some(snap);
+                        changed
+                    });
+                    if let Some(p) = &post {
+                        p(now);
+                    }
+                }
+                next = match kept.take() {
+                    Some(c) => c,
+                    None => match if watch { rx.recv_timeout(Duration::from_millis(900)) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } {
+                        Ok(AudioHubMsg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                        Ok(AudioHubMsg::Wake) => Cmd::Refresh,
+                        Ok(AudioHubMsg::User(c)) => c,
+                        Err(RecvTimeoutError::Timeout) => Cmd::Refresh,
+                    },
+                };
+                while let Ok(msg) = rx.try_recv() {
+                    match msg {
+                        AudioHubMsg::Stop => {
+                            if let Some(o) = open.take() {
+                                let _ = o.1.UnregisterControlChangeNotify(&on_volume);
+                            }
+                            if registered {
+                                let _ = e.UnregisterEndpointNotificationCallback(&on_device);
+                            }
+                            return;
+                        }
+                        AudioHubMsg::Wake => {}
+                        AudioHubMsg::User(c) => match (&next, &c) {
+                            (_, Cmd::Refresh) => {}
+                            (Cmd::Refresh, _) | (Cmd::Volume(_), Cmd::Volume(_)) => next = c,
+                            (Cmd::Session(a, _), Cmd::Session(b, _)) if a == b => next = c,
+                            (Cmd::Step(a), Cmd::Step(b)) => next = Cmd::Step(a + b),
+                            _ => {
+                                kept = Some(c);
+                                break;
+                            }
+                        },
+                    }
+                }
+            }
+            if let Some(o) = open.take() {
+                let _ = o.1.UnregisterControlChangeNotify(&on_volume);
+            }
+            if registered {
+                let _ = e.UnregisterEndpointNotificationCallback(&on_device);
+            }
+        })
+        .ok();
+
+    if thread.is_none() {
+        let (lock, cvar) = &*done;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
+
+    AudioHubHandle { tx, done, thread, hub, activity_id }
+}
+
+/// Starts a hub-backed WASAPI loopback listener that pauses loopback capture whenever
+/// `hub.subscriber_count() == 0` and exits cleanly on `hub.cancel()` or `shutdown()`.
+pub fn listen_with_hub(
+    app: String,
+    hub: SubscriberHub<AudioSnapshot>,
+    post: Option<Post<[f32; BANDS]>>,
+) -> AudioLevelsHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let stop_w = Arc::clone(&stop);
+    let done_w = Arc::clone(&done);
+    let hub_w = hub.clone();
+
+    let thread = std::thread::Builder::new()
+        .name("levels-hub".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    let (lock, cvar) = &*self.0;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cvar.notify_all();
+                }
+            }
+            let _done_guard = DoneGuard(done_w);
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let mut flat = true;
+            while !stop_w.load(Relaxed) && !hub_w.is_cancelled() {
+                if !hub_w.is_active() {
+                    if !flat {
+                        hub_w.update(|cur| {
+                            let mut snap = cur.take().unwrap_or_default();
+                            snap.bands = [0.0; BANDS];
+                            *cur = Some(snap);
+                            true
+                        });
+                        if let Some(p) = &post {
+                            p([0.0; BANDS]);
+                        }
+                        flat = true;
+                    }
+                    hub_w.wait_while_inactive(Duration::from_millis(250));
+                    continue;
+                }
+                let _ = capture_while(&app, &mut flat, || {
+                    !stop_w.load(Relaxed) && hub_w.is_active()
+                }, |levels| {
+                    hub_w.update(|cur| {
+                        let mut snap = cur.take().unwrap_or_default();
+                        snap.bands = levels;
+                        *cur = Some(snap);
+                        true
+                    });
+                    if let Some(p) = &post {
+                        p(levels);
+                    }
+                });
+                if stop_w.load(Relaxed) || hub_w.is_cancelled() {
+                    break;
+                }
+                if !flat {
+                    hub_w.update(|cur| {
+                        let mut snap = cur.take().unwrap_or_default();
+                        snap.bands = [0.0; BANDS];
+                        *cur = Some(snap);
+                        true
+                    });
+                    if let Some(p) = &post {
+                        p([0.0; BANDS]);
+                    }
+                    flat = true;
+                }
+                if hub_w.is_active() {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        })
+        .ok();
+
+    if thread.is_none() {
+        let (lock, cvar) = &*done;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
+
+    AudioLevelsHandle { stop, done, thread, hub }
+}
+
 /// Runs until the sender is dropped.
 pub fn start(post: Post<Sound>) -> Sender<Cmd> {
     let (tx, rx) = channel();
@@ -395,6 +845,15 @@ fn rank(app: &str, playing: &[Session], peak: f32, usual: bool) -> (bool, bool, 
 
 const N: usize = 1024;
 fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Result<()> {
+    capture_while(app, flat, || LISTENING.load(Relaxed) == me, |levels| post(levels))
+}
+
+fn capture_while(
+    app: &str,
+    flat: &mut bool,
+    keep_going: impl Fn() -> bool,
+    mut emit: impl FnMut([f32; BANDS]),
+) -> Result<()> {
     unsafe {
         let e = enumerator()?;
         let d = output_of(&e, app)?;
@@ -414,9 +873,9 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Re
         let mut ring = vec![0f32; N];
         let mut at = 0;
         let mut dance = Dance::default();
-        while LISTENING.load(Relaxed) == me {
+        while keep_going() {
             std::thread::sleep(Duration::from_millis(33));
-            if LISTENING.load(Relaxed) != me {
+            if !keep_going() {
                 break;
             }
             let mut any = false;
@@ -433,9 +892,9 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Re
                 cap.ReleaseBuffer(n)?;
             }
             if let Some(levels) = dance.step(if any { bands(&ring, at, rate) } else { [SILENCE; BANDS] }) {
-                if LISTENING.load(Relaxed) == me {
+                if keep_going() {
                     *flat = levels == [0.0; BANDS];
-                    post(levels);
+                    emit(levels);
                 }
             }
             // Nothing to hear for two seconds: is it playing somewhere else by now?
@@ -584,5 +1043,24 @@ mod tests {
         assert!(rank(app, &[s("Spotify.exe", false)], 0.0, false) < rank(app, &game, 0.9, true));
         assert!(rank("308046B0AF4A39CB", &spotify, 0.9, false) < rank("308046B0AF4A39CB", &game, 0.1, true));
         assert!(rank("308046B0AF4A39CB", &spotify, 0.9, false) > rank("308046B0AF4A39CB", &[], 0.0, true));
+    }
+
+    #[test]
+    fn apply_sound_to_snapshot_preserves_bands_and_bounds_lists() {
+        let mut snap = AudioSnapshot { bands: [0.1, 0.2, 0.3, 0.4, 0.5], ..Default::default() };
+        let sound = Sound {
+            volume: 0.75,
+            muted: false,
+            device: "dev-1".into(),
+            devices: (0..40).map(|i| Device { id: format!("id-{i}"), name: format!("dev-{i}"), headphones: false }).collect(),
+            sessions: vec![Session { exe: r"C:\Apps\player.exe".into(), volume: 0.5, muted: false, playing: true }],
+        };
+        apply_sound_to_snapshot(&mut snap, &sound, (0.9, true));
+        assert_eq!(snap.master_volume, 0.75);
+        assert_eq!(snap.mic_volume, 0.9);
+        assert!(snap.mic_muted);
+        assert_eq!(snap.bands, [0.1, 0.2, 0.3, 0.4, 0.5]);
+        assert_eq!(snap.devices.len(), goat_core::hubs::MAX_AUDIO_DEVICES);
+        assert_eq!(snap.app_sessions.len(), 1);
     }
 }

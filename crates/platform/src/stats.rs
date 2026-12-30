@@ -1,5 +1,10 @@
 //! Processor, memory, disks, network traffic. Read only while something shows them.
+use crate::Post;
+use goat_core::hubs::{DiskSnapshot, MetricsSnapshot, ProcessMetricSnapshot, SubscriberHub};
 use std::collections::HashMap;
+use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -211,6 +216,198 @@ fn drive_times(n: u32) -> Option<(i64, i64)> {
     ask::<DISK_PERFORMANCE>(&format!(r"\\.\PhysicalDrive{n}"), IOCTL_DISK_PERFORMANCE).map(|p| (p.IdleTime, p.QueryTime))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatsAsk {
+    pub disks: bool,
+    pub disk_activity: bool,
+    pub top: Option<bool>,
+}
+
+enum StatsHubMsg {
+    Ask(StatsAsk),
+    Wake,
+    Stop,
+}
+
+/// Handle to the hub-backed system metrics worker with bounded queue and join deadline.
+pub struct StatsHubHandle {
+    tx: SyncSender<StatsHubMsg>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+    hub: SubscriberHub<MetricsSnapshot>,
+    activity_id: Option<u64>,
+}
+
+impl StatsHubHandle {
+    pub fn request(&self, ask: StatsAsk) -> bool {
+        match self.tx.try_send(StatsHubMsg::Ask(ask)) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        *self.done.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Signals shutdown and waits up to `deadline` for the sampler thread to exit.
+    pub fn shutdown(mut self, deadline: Duration) -> bool {
+        if let Some(id) = self.activity_id.take() {
+            self.hub.remove_activity_listener(id);
+        }
+        self.hub.cancel();
+        let _ = self.tx.try_send(StatsHubMsg::Stop);
+        let (lock, cvar) = &*self.done;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cvar.wait_timeout_while(guard, deadline, |finished| !*finished).unwrap_or_else(|e| e.into_inner());
+        let finished = *guard;
+        drop(guard);
+        if finished {
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+        finished
+    }
+}
+
+impl Drop for StatsHubHandle {
+    fn drop(&mut self) {
+        if let Some(id) = self.activity_id.take() {
+            self.hub.remove_activity_listener(id);
+        }
+        let _ = self.tx.try_send(StatsHubMsg::Stop);
+    }
+}
+
+fn to_metrics_snapshot(stats: &Stats, top: Option<&[Process]>) -> MetricsSnapshot {
+    MetricsSnapshot {
+        cpu_pct: (stats.cpu * 100.0).clamp(0.0, 100.0),
+        ram_used_bytes: stats.mem_used,
+        ram_total_bytes: stats.mem_total,
+        gpu_pct: None,
+        gpu_temp_c: None,
+        npu_pct: None,
+        disk_bps: 0,
+        net_rx_bps: stats.down,
+        net_tx_bps: stats.up,
+        disks: stats
+            .disks
+            .iter()
+            .map(|d| DiskSnapshot {
+                letter: d.letter,
+                label: d.label.clone(),
+                free_bytes: d.free,
+                total_bytes: d.total,
+                busy_pct: (d.busy * 100.0).clamp(0.0, 100.0),
+            })
+            .collect(),
+        top_processes: top
+            .unwrap_or(&[])
+            .iter()
+            .map(|p| ProcessMetricSnapshot {
+                pid: 0,
+                create_time: 0,
+                key: p.exe.clone(),
+                display: crate::util::file_stem(&p.exe),
+                exe_path: Some(p.exe.clone()),
+                cpu_pct: (p.cpu * 100.0).clamp(0.0, 100.0),
+                memory_bytes: p.memory,
+                protected: false,
+                admin: false,
+            })
+            .collect(),
+    }
+    .bounded()
+}
+
+/// Starts a shared metrics sampler that publishes into `hub` (and optionally `post`),
+/// suspending all system/disk/process polling whenever `hub.subscriber_count() == 0`.
+pub fn start_with_hub(
+    hub: SubscriberHub<MetricsSnapshot>,
+    interval: Duration,
+    post: Option<Post<(Stats, Option<Vec<Process>>)>>,
+) -> StatsHubHandle {
+    let (tx, rx) = sync_channel::<StatsHubMsg>(16);
+    let wake_tx = tx.clone();
+    let activity_id = hub.on_activity(Arc::new(move |_| {
+        let _ = wake_tx.try_send(StatsHubMsg::Wake);
+    }));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_worker = Arc::clone(&done);
+    let hub_worker = hub.clone();
+    let poll_every = interval.max(Duration::from_millis(100));
+
+    let thread = std::thread::Builder::new()
+        .name("stats-hub".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    let (lock, cvar) = &*self.0;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cvar.notify_all();
+                }
+            }
+            let _done_guard = DoneGuard(done_worker);
+            let mut sampler = Sampler::default();
+            let mut ask = StatsAsk::default();
+            loop {
+                if hub_worker.is_cancelled() {
+                    break;
+                }
+                if !hub_worker.is_active() {
+                    sampler.clear_top();
+                    sampler.drives.clear();
+                    sampler.net = None;
+                    sampler.cpu = (0, 0);
+                    match rx.recv() {
+                        Ok(StatsHubMsg::Ask(a)) => ask = a,
+                        Ok(StatsHubMsg::Wake) => {}
+                        Ok(StatsHubMsg::Stop) | Err(_) => break,
+                    }
+                    continue;
+                }
+                let sample_now = sampler.sample(ask.disks, ask.disk_activity);
+                let top = match ask.top {
+                    Some(by_mem) => Some(sampler.top(6, by_mem)),
+                    None => {
+                        sampler.clear_top();
+                        None
+                    }
+                };
+                hub_worker.publish(to_metrics_snapshot(&sample_now, top.as_deref()));
+                if let Some(p) = &post {
+                    p((sample_now, top));
+                }
+                match rx.recv_timeout(poll_every) {
+                    Ok(StatsHubMsg::Ask(a)) => ask = a,
+                    Ok(StatsHubMsg::Wake) => {}
+                    Ok(StatsHubMsg::Stop) => break,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                while let Ok(extra) = rx.try_recv() {
+                    match extra {
+                        StatsHubMsg::Ask(a) => ask = a,
+                        StatsHubMsg::Wake => {}
+                        StatsHubMsg::Stop => return,
+                    }
+                }
+            }
+        })
+        .ok();
+
+    if thread.is_none() {
+        let (lock, cvar) = &*done;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
+
+    StatsHubHandle { tx, done, thread, hub, activity_id }
+}
+
 /// The letters of the disks that are built in, or behave like it.
 pub(crate) fn fixed() -> Vec<char> {
     const FIXED: u32 = 3;
@@ -264,5 +461,24 @@ mod tests {
         let out = s.sample(false, false);
         assert!(out.disks.is_empty());
         assert!(s.drives.is_empty());
+    }
+
+    #[test]
+    fn hub_suspends_when_no_subscribers_and_shuts_down_within_deadline() {
+        let hub = SubscriberHub::<MetricsSnapshot>::new();
+        let handle = start_with_hub(hub.clone(), Duration::from_millis(50), None);
+        // No subscribers -> stays inactive with zero revisions published.
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(hub.revision(), 0);
+
+        let guard = hub.subscribe();
+        assert!(hub.wait_for_change(0, Duration::from_secs(2)));
+        let rev_after = hub.revision();
+        assert!(rev_after >= 1);
+
+        drop(guard);
+        assert!(!hub.is_active());
+        assert!(handle.shutdown(Duration::from_secs(2)));
+        assert!(hub.is_cancelled());
     }
 }

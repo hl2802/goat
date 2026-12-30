@@ -1,22 +1,106 @@
 //! Hiding the Windows taskbar, and always being able to bring it back.
 //!
-//! Before anything is hidden the original state is written to a file. As long as that file
-//! exists the taskbar is ours to restore: on exit, by the guard process, or on the next start.
-use crate::util::data_dir;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+//! Before anything is hidden the original state is written to an atomic versioned journal.
+//! As long as that journal exists the taskbar is ours to restore: on exit, by the guard
+//! process, or on the next start.
+use crate::util::{current_session_id, data_dir, open_verified, process_identity, ProcessIdentity};
+pub use goat_core::store::{JournalStatus, TaskbarJournal, TASKBAR_JOURNAL_SCHEMA};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{GetCurrentProcessId, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-fn note() -> PathBuf {
-    data_dir().join("taskbar.txt")
+pub const REHIDE_MAX_ATTEMPTS: usize = 5;
+pub const REHIDE_WINDOW_MS: u64 = 10_000;
+
+#[derive(Default, Debug)]
+pub struct RehideLimiter {
+    attempts: VecDeque<u64>,
+}
+
+impl RehideLimiter {
+    pub fn allow_rehide(&mut self, now_ms: u64) -> bool {
+        while self.attempts.front().is_some_and(|&t| t.saturating_add(REHIDE_WINDOW_MS) <= now_ms) {
+            self.attempts.pop_front();
+        }
+        if self.attempts.len() >= REHIDE_MAX_ATTEMPTS {
+            return false;
+        }
+        self.attempts.push_back(now_ms);
+        true
+    }
+
+    pub fn reset(&mut self) {
+        self.attempts.clear();
+    }
+}
+
+static REHIDE_LIMITER: Mutex<RehideLimiter> = Mutex::new(RehideLimiter { attempts: VecDeque::new() });
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn journal_path_in(dir: &Path) -> PathBuf {
+    dir.join("taskbar-journal.json")
+}
+fn legacy_note_in(dir: &Path) -> PathBuf {
+    dir.join("taskbar.txt")
+}
+
+pub fn read_journal_in(dir: &Path) -> Option<TaskbarJournal> {
+    let jp = journal_path_in(dir);
+    if jp.exists() {
+        if let Some(text) = goat_core::store::read(&jp) {
+            if let Some(j) = TaskbarJournal::from_json(&text) {
+                return Some(j);
+            }
+        }
+    }
+    let lp = legacy_note_in(dir);
+    if lp.exists() {
+        if let Some(text) = goat_core::store::read(&lp) {
+            return Some(TaskbarJournal::from_legacy_text(&text, current_session_id().unwrap_or(0), ABS_ALWAYSONTOP));
+        }
+    }
+    None
+}
+
+fn has_journal_in(dir: &Path) -> bool {
+    journal_path_in(dir).exists() || legacy_note_in(dir).exists()
+}
+
+fn write_journal_in(dir: &Path, j: &TaskbarJournal) -> std::io::Result<()> {
+    goat_core::store::save(&journal_path_in(dir), j)
+}
+
+fn remove_journal_in(dir: &Path) {
+    let jp = journal_path_in(dir);
+    let _ = std::fs::remove_file(&jp);
+    let _ = std::fs::remove_file(jp.with_extension("tmp"));
+    let _ = std::fs::remove_file(legacy_note_in(dir));
+}
+
+fn next_generation(prev: Option<&TaskbarJournal>) -> u64 {
+    let floor = prev.map_or(0, |j| j.generation);
+    let gen = GENERATION.fetch_add(1, SeqCst);
+    if gen <= floor {
+        let next = floor + 1;
+        GENERATION.fetch_max(next + 1, SeqCst);
+        next
+    } else {
+        gen
+    }
 }
 
 /// Explorer's taskbars. The tray host of this app has the same class name and must not be touched.
@@ -127,13 +211,91 @@ pub fn finish(time: Duration) -> bool {
 static RETURNED: AtomicBool = AtomicBool::new(false);
 
 pub fn hidden() -> bool {
-    note().exists()
+    has_journal_in(&data_dir())
 }
+
+fn current_owner_identity() -> ProcessIdentity {
+    let pid = unsafe { GetCurrentProcessId() };
+    process_identity(pid).unwrap_or(ProcessIdentity { pid, create_time: 0, session_id: current_session_id().unwrap_or(0) })
+}
+
+pub fn stage_takeover_in(dir: &Path, owner: ProcessIdentity, snapshot_state: u32) -> std::io::Result<TaskbarJournal> {
+    let existing = read_journal_in(dir);
+    let original_appbar_state = existing.as_ref().map_or(snapshot_state, |j| j.original_appbar_state);
+    let generation = next_generation(existing.as_ref());
+    let staged = TaskbarJournal {
+        schema_version: TASKBAR_JOURNAL_SCHEMA,
+        generation,
+        session_id: owner.session_id,
+        owner_pid: owner.pid,
+        owner_create_time: owner.create_time,
+        original_appbar_state,
+        status: JournalStatus::Staged,
+    };
+    write_journal_in(dir, &staged)?;
+    let active = TaskbarJournal { status: JournalStatus::Active, ..staged };
+    if let Err(e) = write_journal_in(dir, &active) {
+        if existing.is_none() {
+            let _ = std::fs::remove_file(journal_path_in(dir));
+        }
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(legacy_note_in(dir));
+    Ok(active)
+}
+
+fn should_restore_journal(j: &TaskbarJournal, cur_session: Option<u32>, owner_alive: bool) -> bool {
+    if j.generation == 0 {
+        return true;
+    }
+    match cur_session {
+        Some(s) if s != j.session_id => !owner_alive,
+        _ => true,
+    }
+}
+
+fn is_journal_owner_alive(j: &TaskbarJournal) -> bool {
+    if j.owner_pid == 0 || j.owner_create_time == 0 {
+        return false;
+    }
+    let id = ProcessIdentity { pid: j.owner_pid, create_time: j.owner_create_time, session_id: j.session_id };
+    let Some(h) = open_verified(id, PROCESS_SYNCHRONIZE) else {
+        return false;
+    };
+    let alive = unsafe { WaitForSingleObject(h, 0) } == WAIT_TIMEOUT;
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    alive
+}
+
+pub fn restore_with<F>(dir: &Path, cur_session: Option<u32>, is_owner_alive: impl FnOnce(&TaskbarJournal) -> bool, apply: F) -> bool
+where
+    F: FnOnce(u32) -> bool,
+{
+    let Some(mut journal) = read_journal_in(dir) else { return false };
+    if !should_restore_journal(&journal, cur_session, is_owner_alive(&journal)) {
+        return false;
+    }
+    journal.status = JournalStatus::Restoring;
+    let _ = write_journal_in(dir, &journal);
+    let verified = apply(journal.original_appbar_state);
+    if verified {
+        remove_journal_in(dir);
+    }
+    verified
+}
+
 pub fn hide() {
     ask(|| {
-        let state = (!hidden()).then(|| unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) } as u32);
-        if state.is_some_and(|s| goat_core::store::write_atomic(&note(), s.to_string().as_bytes()).is_err()) {
+        let dir = data_dir();
+        let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) } as u32;
+        if stage_takeover_in(&dir, current_owner_identity(), state).is_err() {
+            // Abort takeover and remain in coexist mode if snapshot/atomic write fails.
             return;
+        }
+        if let Ok(mut lim) = REHIDE_LIMITER.lock() {
+            lim.reset();
         }
         RETURNED.store(false, SeqCst);
         // Out of sight first: that needs no answer.
@@ -158,6 +320,15 @@ pub fn cover() {
 }
 /// After Explorer restarted: its new taskbar knows nothing of the old one.
 pub fn cover_again() {
+    if RETURNED.load(SeqCst) || !hidden() {
+        return;
+    }
+    let allowed = REHIDE_LIMITER.lock().map(|mut l| l.allow_rehide(monotonic_ms())).unwrap_or(true);
+    if !allowed {
+        RETURNED.store(true, SeqCst);
+        ask(restore);
+        return;
+    }
     cover();
     ask(|| {
         if !RETURNED.load(SeqCst) && hidden() {
@@ -175,26 +346,50 @@ pub fn give_back(time: Duration) {
 }
 /// Put everything back. Safe to call at any time, from any process, but it waits for Explorer.
 pub fn restore() {
-    let Ok(t) = std::fs::read_to_string(note()) else { return };
+    let dir = data_dir();
+    let Some(mut journal) = read_journal_in(&dir) else { return };
+    if !should_restore_journal(&journal, current_session_id(), is_journal_owner_alive(&journal)) {
+        return;
+    }
     let bars = explorer_bars();
     if bars.is_empty() {
-        // Explorer is not running; it will start with a visible taskbar and the note stays for later.
+        // Explorer is not running; it will start with a visible taskbar and the journal stays for later.
         return;
     }
     RETURNED.store(true, SeqCst);
-    let show = || {
-        for h in &bars {
+    if let Ok(mut lim) = REHIDE_LIMITER.lock() {
+        lim.reset();
+    }
+    journal.status = JournalStatus::Restoring;
+    let _ = write_journal_in(&dir, &journal);
+    let show = |target_bars: &[HWND]| {
+        for h in target_bars {
             unsafe {
                 let _ = ShowWindowAsync(*h, SW_SHOWNA);
             }
         }
     };
-    show();
-    set_state(t.trim().parse().unwrap_or(ABS_ALWAYSONTOP));
-    // Not before Explorer has answered. If it never does, there still is something for the guard to go by.
-    let _ = std::fs::remove_file(note());
+    show(&bars);
+    set_state(journal.original_appbar_state);
+    let all_visible = || {
+        let current = explorer_bars();
+        !current.is_empty() && current.iter().all(|h| unsafe { IsWindowVisible(*h).as_bool() })
+    };
+    let mut visible = all_visible();
+    for _ in 0..3 {
+        if visible {
+            break;
+        }
+        show(&bars);
+        std::thread::sleep(Duration::from_millis(30));
+        visible = all_visible();
+    }
+    if visible {
+        // Not before Explorer bars are verified visible. Otherwise keep journal for `--restore` / guard retry.
+        remove_journal_in(&dir);
+    }
     // Another copy that is still running may have hidden it in the meantime.
-    show();
+    show(&bars);
 }
 
 /// A taskbar that hides itself can come back stuck in view, until the pointer passes over it.
@@ -359,5 +554,65 @@ mod tests {
         drop(tx);
         assert!(finish(Duration::from_secs(5)));
         assert_eq!(order.iter().collect::<Vec<_>>(), [1, 2]);
+    }
+    #[test]
+    fn rehide_limiter_caps_at_five_per_ten_seconds() {
+        let mut lim = RehideLimiter::default();
+        for t in [0, 500, 1000, 2000, 9999] {
+            assert!(lim.allow_rehide(t), "attempt at {t} should be allowed");
+        }
+        // 6th attempt within 10s is rejected.
+        assert!(!lim.allow_rehide(9999));
+        // Once t=0 ages out (>= 10_000 ms), another rehide is allowed.
+        assert!(lim.allow_rehide(10_000));
+        assert!(!lim.allow_rehide(10_200));
+        lim.reset();
+        assert!(lim.allow_rehide(10_200));
+    }
+    #[test]
+    fn journal_takeover_legacy_migration_and_idempotent_restore() {
+        let dir = std::env::temp_dir().join(format!("goat-taskbar-journal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Idempotent restore when no journal exists: never calls apply.
+        let mut called = false;
+        assert!(!restore_with(&dir, Some(1), |_| false, |_| {
+            called = true;
+            true
+        }));
+        assert!(!called);
+
+        // Legacy taskbar.txt read-fallback and migration preserves original_appbar_state.
+        std::fs::write(legacy_note_in(&dir), "2").unwrap();
+        let legacy = read_journal_in(&dir).expect("legacy journal");
+        assert_eq!(legacy.original_appbar_state, 2);
+        assert_eq!(legacy.generation, 0);
+
+        let owner = ProcessIdentity { pid: 1234, create_time: 999_000, session_id: 3 };
+        let active = stage_takeover_in(&dir, owner, 99).unwrap();
+        assert_eq!(active.status, JournalStatus::Active);
+        assert_eq!(active.original_appbar_state, 2);
+        assert!(!legacy_note_in(&dir).exists(), "legacy note migrated");
+        assert_eq!(read_journal_in(&dir).unwrap(), active);
+
+        // Cross-session restore blocked while owner is alive.
+        assert!(!restore_with(&dir, Some(99), |_| true, |_| true));
+        assert!(has_journal_in(&dir));
+
+        // If Explorer bars fail visibility verification, journal is kept.
+        assert!(!restore_with(&dir, Some(3), |_| true, |_| false));
+        assert!(has_journal_in(&dir));
+
+        // Verified restore restores original state and removes journal.
+        let mut restored_state = None;
+        assert!(restore_with(&dir, Some(3), |_| true, |s| {
+            restored_state = Some(s);
+            true
+        }));
+        assert_eq!(restored_state, Some(2));
+        assert!(!has_journal_in(&dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

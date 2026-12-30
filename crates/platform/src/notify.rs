@@ -1,13 +1,16 @@
 //! Notifications that other apps show.
 use crate::sqlite::Db;
 use crate::Post;
+use goat_core::hubs::{NotifySnapshot, NotifySummary, SubscriberHub};
 use goat_core::looks::Looks;
 use goat_core::toast::{face, lines, link, Face};
 use std::collections::HashSet;
 use std::ffi::CStr;
 use std::fs::File;
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 use windows::core::*;
 use windows::UI::Notifications::Management::*;
@@ -118,6 +121,249 @@ fn still_gone(gone: &mut HashSet<u32>, present: &[u32], cleared: bool) {
     }
     // Once Windows forgets one, so do we, so a later notification may reuse its id.
     gone.retain(|id| present.contains(id));
+}
+
+const HUB_QUEUE_CAP: usize = 64;
+
+enum HubMsg {
+    User(Cmd),
+    Wake,
+    Stop,
+}
+
+/// Handle to the hub-backed notifications worker with a bounded queue and explicit shutdown deadline.
+pub struct NotifyHubHandle {
+    tx: SyncSender<HubMsg>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+    hub: SubscriberHub<NotifySnapshot>,
+    activity_id: Option<u64>,
+}
+
+impl NotifyHubHandle {
+    pub fn send(&self, cmd: Cmd) -> bool {
+        match self.tx.try_send(HubMsg::User(cmd)) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => false,
+            Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        *self.done.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Signals shutdown and waits up to `deadline` for the worker thread to exit.
+    pub fn shutdown(mut self, deadline: Duration) -> bool {
+        if let Some(id) = self.activity_id.take() {
+            self.hub.remove_activity_listener(id);
+        }
+        self.hub.cancel();
+        let _ = self.tx.try_send(HubMsg::Stop);
+        let (lock, cvar) = &*self.done;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cvar.wait_timeout_while(guard, deadline, |finished| !*finished).unwrap_or_else(|e| e.into_inner());
+        let finished = *guard;
+        drop(guard);
+        if finished {
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+        finished
+    }
+}
+
+impl Drop for NotifyHubHandle {
+    fn drop(&mut self) {
+        if let Some(id) = self.activity_id.take() {
+            self.hub.remove_activity_listener(id);
+        }
+        let _ = self.tx.try_send(HubMsg::Stop);
+    }
+}
+
+fn to_snapshot(notes: &[Note], new_ids: &[u32], access_granted: Option<bool>) -> NotifySnapshot {
+    let items = notes
+        .iter()
+        .map(|n| NotifySummary::bounded(n.id, &n.app, &n.aumid, &n.title, &n.body, n.at.saturating_mul(1000), false))
+        .collect();
+    NotifySnapshot {
+        access_granted,
+        unread_count: notes.len(),
+        dnd: false,
+        items,
+        new_ids: new_ids.to_vec(),
+    }
+    .bounded()
+}
+
+/// Starts a hub-backed notifications worker that suspends WinRT/SQLite polling
+/// whenever `hub.subscriber_count() == 0` and stops on `hub.cancel()` or shutdown.
+pub fn start_with_hub(hub: SubscriberHub<NotifySnapshot>, post: Option<Post<Event>>) -> NotifyHubHandle {
+    let (tx, rx) = sync_channel::<HubMsg>(HUB_QUEUE_CAP);
+    let wake_tx = tx.clone();
+    let activity_id = hub.on_activity(Arc::new(move |_| {
+        let _ = wake_tx.try_send(HubMsg::Wake);
+    }));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_worker = Arc::clone(&done);
+    let hub_worker = hub.clone();
+
+    let thread = std::thread::Builder::new()
+        .name("notifications-hub".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    let (lock, cvar) = &*self.0;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cvar.notify_all();
+                }
+            }
+            let _done_guard = DoneGuard(done_worker);
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            }
+            let Ok(l) = UserNotificationListener::Current() else {
+                hub_worker.publish(to_snapshot(&[], &[], Some(false)));
+                if let Some(p) = &post {
+                    p(Event::Denied);
+                }
+                return;
+            };
+            let allowed = |s: Result<UserNotificationListenerAccessStatus>| s.is_ok_and(|s| s == UserNotificationListenerAccessStatus::Allowed);
+            if !allowed(l.GetAccessStatus()) && !allowed(l.RequestAccessAsync().and_then(|a| a.join())) {
+                hub_worker.publish(to_snapshot(&[], &[], Some(false)));
+                if let Some(p) = &post {
+                    p(Event::Denied);
+                }
+            }
+            let mut last: Vec<Note> = vec![];
+            let (mut looked, mut late): (Vec<u32>, u32) = (vec![], 0);
+            let mut seen: Option<HashSet<u32>> = None;
+            let mut gone: HashSet<u32> = HashSet::new();
+            let (mut cleared, mut forced) = (false, false);
+            let mut looks = Looks::default();
+            loop {
+                if hub_worker.is_cancelled() {
+                    break;
+                }
+                if !hub_worker.is_active() {
+                    match rx.recv() {
+                        Ok(HubMsg::User(Cmd::Remove(id))) => {
+                            let _ = l.RemoveNotification(id);
+                            gone.insert(id);
+                            forced = true;
+                            looks.again();
+                        }
+                        Ok(HubMsg::User(Cmd::Clear)) => {
+                            let _ = l.ClearNotifications();
+                            (cleared, forced) = (true, true);
+                            looks.again();
+                        }
+                        Ok(HubMsg::User(Cmd::Look)) => looks.again(),
+                        Ok(HubMsg::Wake) => looks.again(),
+                        Ok(HubMsg::Stop) | Err(_) => break,
+                    }
+                    continue;
+                }
+                match rx.recv_timeout(Duration::from_millis(1500)) {
+                    Ok(HubMsg::User(Cmd::Remove(id))) => {
+                        let _ = l.RemoveNotification(id);
+                        gone.insert(id);
+                        forced = true;
+                        looks.again();
+                    }
+                    Ok(HubMsg::User(Cmd::Clear)) => {
+                        let _ = l.ClearNotifications();
+                        (cleared, forced) = (true, true);
+                        looks.again();
+                    }
+                    Ok(HubMsg::User(Cmd::Look)) | Ok(HubMsg::Wake) => looks.again(),
+                    Ok(HubMsg::Stop) => break,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                while let Ok(extra) = rx.try_recv() {
+                    match extra {
+                        HubMsg::Stop => return,
+                        HubMsg::User(Cmd::Remove(id)) => {
+                            let _ = l.RemoveNotification(id);
+                            gone.insert(id);
+                            forced = true;
+                            looks.again();
+                        }
+                        HubMsg::User(Cmd::Clear) => {
+                            let _ = l.ClearNotifications();
+                            (cleared, forced) = (true, true);
+                            looks.again();
+                        }
+                        HubMsg::User(Cmd::Look) | HubMsg::Wake => looks.again(),
+                    }
+                }
+                if hub_worker.is_cancelled() || !hub_worker.is_active() {
+                    continue;
+                }
+                if !looks.due(stamp()) {
+                    continue;
+                }
+                if !allowed(l.GetAccessStatus()) {
+                    looks.again();
+                    continue;
+                }
+                let Ok(list) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|a| a.join()) else {
+                    looks.again();
+                    continue;
+                };
+                let ids: Vec<u32> = (&list).into_iter().filter_map(|n| n.Id().ok()).collect();
+                still_gone(&mut gone, &ids, cleared);
+                cleared = false;
+                if !forced && seen.is_some() && ids.len() == looked.len() && ids.iter().all(|i| looked.contains(i)) {
+                    continue;
+                }
+                let mut now = match read(&ids, &last) {
+                    Some(v) => v,
+                    None if late < 5 => {
+                        late += 1;
+                        looks.again();
+                        continue;
+                    }
+                    None => list.into_iter().filter_map(|n| ask(&n).ok()).collect(),
+                };
+                late = if now.len() < ids.len() && late < 5 { late + 1 } else { 0 };
+                looked = if late == 0 {
+                    ids
+                } else {
+                    looks.again();
+                    vec![]
+                };
+                forced = false;
+                now.retain(|n| !n.title.is_empty() || !n.body.is_empty());
+                now.retain(|n| !gone.contains(&n.id));
+                now.sort_by_key(|n| std::cmp::Reverse(n.at));
+                let ids: HashSet<u32> = now.iter().map(|n| n.id).collect();
+                let new = seen.as_ref().map_or(vec![], |s| ids.difference(s).copied().collect());
+                seen = Some(ids);
+                if now != last {
+                    last = now.clone();
+                    hub_worker.publish(to_snapshot(&now, &new, Some(true)));
+                    if let Some(p) = &post {
+                        p(Event::All(now, new));
+                    }
+                }
+            }
+        })
+        .ok();
+
+    if thread.is_none() {
+        let (lock, cvar) = &*done;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
+
+    NotifyHubHandle { tx, done, thread, hub, activity_id }
 }
 
 pub fn start(post: Post<Event>) -> Sender<Cmd> {
@@ -241,5 +487,26 @@ mod tests {
         assert!(gone.contains(&7), "held back while Windows still lists it");
         still_gone(&mut gone, &[8], false);
         assert!(gone.is_empty(), "forgotten once Windows drops it");
+    }
+
+    #[test]
+    fn to_snapshot_bounds_and_counts_unread() {
+        let notes: Vec<Note> = (0..80)
+            .map(|i| Note {
+                id: i,
+                app: "Mail".into(),
+                aumid: "mail.id".into(),
+                title: "Hello".into(),
+                body: "Body".into(),
+                at: 100,
+                face: None,
+                link: None,
+            })
+            .collect();
+        let snap = to_snapshot(&notes, &[1, 2], Some(true));
+        assert_eq!(snap.access_granted, Some(true));
+        assert_eq!(snap.unread_count, 80);
+        assert_eq!(snap.items.len(), goat_core::hubs::MAX_NOTIFY_ITEMS);
+        assert_eq!(snap.new_ids, vec![1, 2]);
     }
 }

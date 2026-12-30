@@ -72,6 +72,22 @@ impl Pixels {
     }
 }
 
+pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_PNG_DIM: u32 = 8192;
+
+pub fn valid_dimensions(w: u32, h: u32, max_dim: u32, max_bytes: usize) -> bool {
+    if w == 0 || h == 0 {
+        return false;
+    }
+    if max_dim > 0 && (w > max_dim || h > max_dim) {
+        return false;
+    }
+    (w as u64)
+        .checked_mul(h as u64)
+        .and_then(|px| px.checked_mul(4))
+        .is_some_and(|bytes| bytes <= max_bytes as u64)
+}
+
 pub(crate) fn wic() -> Result<IWICImagingFactory> {
     unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
 }
@@ -90,10 +106,16 @@ fn copy_out(f: &IWICImagingFactory, src: &IWICBitmapSource, max: u32) -> Result<
             s.Initialize(&src, w, h, WICBitmapInterpolationModeFant)?;
             src = s.cast()?;
         }
+        let total = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or_else(|| Error::from(E_FAIL))?;
+        let stride = w.checked_mul(4).ok_or_else(|| Error::from(E_FAIL))?;
         let c = f.CreateFormatConverter()?;
         c.Initialize(&src, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-        let mut bgra = vec![0u8; w as usize * h as usize * 4];
-        c.CopyPixels(std::ptr::null(), w * 4, &mut bgra)?;
+        let mut bgra = vec![0u8; total];
+        c.CopyPixels(std::ptr::null(), stride, &mut bgra)?;
         Ok(Pixels { w, h, bgra })
     }
 }
@@ -123,6 +145,26 @@ pub fn decode(bytes: &[u8], max: u32) -> Result<Pixels> {
         s.InitializeFromMemory(bytes)?;
         let d = f.CreateDecoderFromStream(&s, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
         copy_out(&f, &d.GetFrame(0)?.cast()?, max)
+    }
+}
+/// Decode an encoded image, rejecting inputs larger than `MAX_IMAGE_BYTES`, dimensions exceeding
+/// `max_dim`, or decoded pixel buffers exceeding `MAX_IMAGE_BYTES` before pixel allocation.
+pub fn decode_bounded(bytes: &[u8], max_dim: u32) -> Result<Pixels> {
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return Err(E_INVALIDARG.into());
+    }
+    unsafe {
+        let f = wic()?;
+        let s = f.CreateStream()?;
+        s.InitializeFromMemory(bytes)?;
+        let d = f.CreateDecoderFromStream(&s, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        let fr = d.GetFrame(0)?;
+        let (mut w, mut h) = (0, 0);
+        fr.GetSize(&mut w, &mut h)?;
+        if !valid_dimensions(w, h, max_dim, MAX_IMAGE_BYTES) {
+            return Err(E_INVALIDARG.into());
+        }
+        copy_out(&f, &fr.cast()?, 0)
     }
 }
 pub fn save_png(path: &std::path::Path, p: &Pixels) -> Result<()> {
@@ -251,5 +293,45 @@ mod tests {
         p.blur(6);
         assert!(p.bgra.iter().all(|v| *v == 100));
         assert_eq!(p.shrink(4, 4).bgra, vec![100; 64]);
+    }
+    #[test]
+    fn valid_dimensions_enforces_dim_and_byte_bounds() {
+        assert!(valid_dimensions(1, 1, MAX_PNG_DIM, MAX_IMAGE_BYTES));
+        assert!(valid_dimensions(8192, 1024, MAX_PNG_DIM, MAX_IMAGE_BYTES));
+        assert!(!valid_dimensions(0, 10, MAX_PNG_DIM, MAX_IMAGE_BYTES));
+        assert!(!valid_dimensions(10, 0, MAX_PNG_DIM, MAX_IMAGE_BYTES));
+        assert!(!valid_dimensions(MAX_PNG_DIM + 1, 1, MAX_PNG_DIM, MAX_IMAGE_BYTES));
+        assert!(!valid_dimensions(1, MAX_PNG_DIM + 1, MAX_PNG_DIM, MAX_IMAGE_BYTES));
+        // Within 8192 dim, but 4096 * 4096 * 4 = 64 MiB > 32 MiB.
+        assert!(!valid_dimensions(4096, 4096, MAX_PNG_DIM, MAX_IMAGE_BYTES));
+        assert!(!valid_dimensions(u32::MAX, 2, 0, MAX_IMAGE_BYTES));
+    }
+    #[test]
+    fn decode_bounded_accepts_valid_and_rejects_oversized_dimensions() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let bmp = |w: i32, h: i32, payload: &[u8]| {
+            let mut b = Vec::with_capacity(54 + payload.len());
+            b.extend_from_slice(b"BM");
+            b.extend_from_slice(&((54 + payload.len()) as u32).to_le_bytes());
+            b.extend_from_slice(&[0; 4]);
+            b.extend_from_slice(&54u32.to_le_bytes());
+            b.extend_from_slice(&40u32.to_le_bytes());
+            b.extend_from_slice(&w.to_le_bytes());
+            b.extend_from_slice(&h.to_le_bytes());
+            b.extend_from_slice(&1u16.to_le_bytes());
+            b.extend_from_slice(&32u16.to_le_bytes());
+            b.extend_from_slice(&[0; 24]);
+            b.extend_from_slice(payload);
+            b
+        };
+        let ok = decode_bounded(&bmp(1, 1, &[10, 20, 30, 255]), MAX_PNG_DIM).unwrap();
+        assert_eq!((ok.w, ok.h, ok.bgra.as_slice()), (1, 1, &[10, 20, 30, 255][..]));
+        // Oversized dimensions must fail before allocating pixel buffers.
+        assert!(decode_bounded(&bmp(MAX_PNG_DIM as i32 + 1, 1, &[0; 4]), MAX_PNG_DIM).is_err());
+        assert!(decode_bounded(&bmp(1, MAX_PNG_DIM as i32 + 1, &[0; 4]), MAX_PNG_DIM).is_err());
+        assert!(decode_bounded(&bmp(4096, 4096, &[0; 4]), MAX_PNG_DIM).is_err());
+        assert!(decode_bounded(&[], MAX_PNG_DIM).is_err());
     }
 }

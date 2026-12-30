@@ -1,7 +1,9 @@
 //! Connection, Wi-Fi networks, Bluetooth.
 use crate::Post;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use goat_core::hubs::{BluetoothDeviceSnapshot, PowerNetSnapshot, SubscriberHub, WifiNetworkSnapshot};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Devices::Bluetooth::*;
@@ -329,6 +331,328 @@ fn paired() -> Vec<Bluetooth> {
     out
 }
 
+const NET_HUB_QUEUE_CAP: usize = 64;
+
+enum NetHubMsg {
+    User(Cmd),
+    Wake,
+    Stop,
+}
+
+/// Handle to the hub-backed power/network worker with bounded queue and explicit shutdown deadline.
+pub struct NetHubHandle {
+    tx: SyncSender<NetHubMsg>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+    hub: SubscriberHub<PowerNetSnapshot>,
+    activity_id: Option<u64>,
+}
+
+impl NetHubHandle {
+    pub fn send(&self, cmd: Cmd) -> bool {
+        match self.tx.try_send(NetHubMsg::User(cmd)) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        *self.done.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn shutdown(mut self, deadline: Duration) -> bool {
+        if let Some(id) = self.activity_id.take() {
+            self.hub.remove_activity_listener(id);
+        }
+        self.hub.cancel();
+        let _ = self.tx.try_send(NetHubMsg::Stop);
+        let (lock, cvar) = &*self.done;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cvar.wait_timeout_while(guard, deadline, |finished| !*finished).unwrap_or_else(|e| e.into_inner());
+        let finished = *guard;
+        drop(guard);
+        if finished {
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+        finished
+    }
+}
+
+impl Drop for NetHubHandle {
+    fn drop(&mut self) {
+        if let Some(id) = self.activity_id.take() {
+            self.hub.remove_activity_listener(id);
+        }
+        let _ = self.tx.try_send(NetHubMsg::Stop);
+    }
+}
+
+struct HubScan {
+    wlan: Wlan,
+    notice: Arc<HubNotice>,
+}
+
+struct HubNotice {
+    interface: GUID,
+    until: Instant,
+    tx: SyncSender<NetHubMsg>,
+}
+
+unsafe extern "system" fn hub_scanned(data: *mut L2_NOTIFICATION_DATA, context: *mut std::ffi::c_void) {
+    let (Some(d), Some(n)) = (unsafe { data.as_ref() }, unsafe { context.cast::<HubNotice>().as_ref() }) else { return };
+    if d.NotificationSource != WLAN_NOTIFICATION_SOURCE_ACM || d.InterfaceGuid != n.interface {
+        return;
+    }
+    let code = WLAN_NOTIFICATION_ACM(d.NotificationCode as i32);
+    if code == wlan_notification_acm_scan_complete || code == wlan_notification_acm_scan_fail {
+        let _ = n.tx.try_send(NetHubMsg::User(Cmd::Scanned(n.until)));
+    }
+}
+
+impl HubScan {
+    fn start(wlan: Wlan, tx: SyncSender<NetHubMsg>) -> Option<Self> {
+        let notice = Arc::new(HubNotice { interface: wlan.interface, until: Instant::now() + Duration::from_secs(4), tx });
+        let scan = Self { wlan, notice };
+        let w = &scan.wlan;
+        unsafe {
+            WlanRegisterNotification(w.handle, WLAN_NOTIFICATION_SOURCE_ACM, false, Some(hub_scanned), Some(Arc::as_ptr(&scan.notice).cast()), None, None);
+            (WlanScan(w.handle, &w.interface, None, None, None) == 0).then_some(scan)
+        }
+    }
+
+    fn next(rx: &Receiver<NetHubMsg>, until: Option<Instant>) -> Option<NetHubMsg> {
+        let Some(until) = until else { return rx.recv().ok() };
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(c) => Some(c),
+            Err(RecvTimeoutError::Timeout) => Some(NetHubMsg::User(Cmd::Scanned(until))),
+            Err(RecvTimeoutError::Disconnected) => None,
+        }
+    }
+}
+
+fn to_power_net_snapshot(net: &Net, bat: Option<crate::power::Battery>) -> PowerNetSnapshot {
+    PowerNetSnapshot {
+        on_ac: bat.is_none_or(|b| b.plugged),
+        battery_pct: bat.map(|b| b.percent),
+        charging: bat.is_some_and(|b| b.charging),
+        saver_on: bat.is_some_and(|b| b.saver),
+        battery_minutes: bat.and_then(|b| b.minutes),
+        online: net.online,
+        wifi_connected: net.online && net.wireless,
+        network_name: net.name.clone(),
+        signal_bars: net.bars,
+        wifi_power: net.wifi,
+        bluetooth_power: net.bluetooth,
+        scanning: net.scanning,
+        location_blocked: net.blocked,
+        failed_ssid: net.failed.clone(),
+        networks: net
+            .networks
+            .iter()
+            .map(|w| WifiNetworkSnapshot {
+                ssid: w.ssid.clone(),
+                signal: w.signal,
+                secure: w.secure,
+                known: w.known,
+                connected: w.connected,
+            })
+            .collect(),
+        bluetooth_devices: net
+            .devices
+            .iter()
+            .map(|d| BluetoothDeviceSnapshot {
+                name: d.name.clone(),
+                connected: d.connected,
+                battery_pct: d.battery,
+            })
+            .collect(),
+    }
+    .bounded()
+}
+
+fn later_hub(tx: &SyncSender<NetHubMsg>, ms: u64, c: Cmd) {
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(ms));
+        let _ = tx.try_send(NetHubMsg::User(c));
+    });
+}
+
+/// Starts a shared network & power worker publishing `PowerNetSnapshot` into `hub` (and
+/// optionally `Net` into `post`). Suspends polling and cleans up WinRT radio/network
+/// tokens on cancellation or shutdown; pauses reads while `hub.subscriber_count() == 0`.
+pub fn start_with_hub(hub: SubscriberHub<PowerNetSnapshot>, post: Option<Post<Net>>) -> NetHubHandle {
+    let (tx, rx) = sync_channel::<NetHubMsg>(NET_HUB_QUEUE_CAP);
+    let own = tx.clone();
+    let wake_tx = tx.clone();
+    let activity_id = hub.on_activity(Arc::new(move |_| {
+        let _ = wake_tx.try_send(NetHubMsg::Wake);
+    }));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_worker = Arc::clone(&done);
+    let hub_worker = hub.clone();
+
+    let thread = std::thread::Builder::new()
+        .name("network-hub".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    let (lock, cvar) = &*self.0;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cvar.notify_all();
+                }
+            }
+            let _done_guard = DoneGuard(done_worker);
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            }
+            let send = own.clone();
+            let net_tok = NetworkInformation::NetworkStatusChanged(&NetworkStatusChangedEventHandler::new(move |_| {
+                let _ = send.try_send(NetHubMsg::User(Cmd::Refresh));
+                Ok(())
+            }))
+            .ok();
+            let mut radio_tokens: Vec<(Radio, i64)> = Vec::new();
+            for kind in [RadioKind::WiFi, RadioKind::Bluetooth] {
+                if let Some(r) = radio(kind) {
+                    let send = own.clone();
+                    if let Ok(tok) = r.StateChanged(&windows::Foundation::TypedEventHandler::new(move |_, _| {
+                        let _ = send.try_send(NetHubMsg::User(Cmd::Refresh));
+                        Ok(())
+                    })) {
+                        radio_tokens.push((r, tok));
+                    }
+                }
+            }
+            let mut net = Net::default();
+            let mut pending: Option<HubScan> = None;
+            let mut last = None;
+            let mut last_snap: Option<PowerNetSnapshot> = None;
+            let mut cmd = Cmd::Refresh;
+            loop {
+                if hub_worker.is_cancelled() {
+                    break;
+                }
+                if !hub_worker.is_active() {
+                    pending = None;
+                    match rx.recv() {
+                        Ok(NetHubMsg::Stop) | Err(_) => break,
+                        Ok(NetHubMsg::Wake) => {
+                            cmd = Cmd::Refresh;
+                            continue;
+                        }
+                        Ok(NetHubMsg::User(c)) => {
+                            match c {
+                                Cmd::WifiPower(on) => power(RadioKind::WiFi, on),
+                                Cmd::BluetoothPower(on) => power(RadioKind::Bluetooth, on),
+                                Cmd::Disconnect => unsafe {
+                                    if let Some(w) = Wlan::open() {
+                                        WlanDisconnect(w.handle, &w.interface, None);
+                                    }
+                                },
+                                _ => {}
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let scan = matches!(cmd, Cmd::Scan);
+                let devices = matches!(cmd, Cmd::Devices);
+                match cmd {
+                    Cmd::Scanned(until) => {
+                        if let Some(done_scan) = pending.take_if(|s| s.notice.until == until) {
+                            done_scan.wlan.read(&mut net);
+                        }
+                    }
+                    Cmd::WifiPower(on) => power(RadioKind::WiFi, on),
+                    Cmd::BluetoothPower(on) => power(RadioKind::Bluetooth, on),
+                    Cmd::Connect(ssid, pw) => {
+                        net.failed = None;
+                        match Wlan::open().and_then(|w| w.connect(&ssid, pw.as_deref())) {
+                            Some(forget_on_fail) => later_hub(&own, 1500, Cmd::Check(ssid, 10, forget_on_fail)),
+                            None => net.failed = Some(ssid),
+                        }
+                        later_hub(&own, 2500, Cmd::Scan);
+                    }
+                    Cmd::Check(ssid, left, forget_on_fail) => {
+                        if let Some(w) = Wlan::open() {
+                            let on = w.list().is_ok_and(|l| l.iter().any(|w| w.ssid == ssid && w.connected));
+                            if on {
+                                later_hub(&own, 0, Cmd::Scan);
+                            } else if left > 0 {
+                                later_hub(&own, 1500, Cmd::Check(ssid, left - 1, forget_on_fail));
+                            } else {
+                                if forget_on_fail {
+                                    w.forget(&ssid);
+                                }
+                                net.failed = Some(ssid);
+                                later_hub(&own, 0, Cmd::Scan);
+                            }
+                        }
+                    }
+                    Cmd::Disconnect => unsafe {
+                        if let Some(w) = Wlan::open() {
+                            WlanDisconnect(w.handle, &w.interface, None);
+                        }
+                    },
+                    _ => {}
+                }
+                status(&mut net);
+                let on = |k| radio(k).map(|r| r.State().is_ok_and(|s| s == RadioState::On));
+                (net.wifi, net.bluetooth) = (on(RadioKind::WiFi), on(RadioKind::Bluetooth));
+                if net.wifi != Some(true) {
+                    pending = None;
+                } else if scan && pending.is_none() {
+                    if let Some(w) = Wlan::open() {
+                        w.read(&mut net);
+                        if !net.blocked {
+                            pending = HubScan::start(w, own.clone());
+                        }
+                    }
+                }
+                net.scanning = pending.is_some();
+                if devices {
+                    net.devices = if net.bluetooth == Some(true) { paired() } else { vec![] };
+                }
+                let snap = to_power_net_snapshot(&net, crate::power::battery());
+                if last_snap.as_ref() != Some(&snap) {
+                    last_snap = Some(snap.clone());
+                    hub_worker.publish(snap);
+                }
+                if last.as_ref() != Some(&net) {
+                    last = Some(net.clone());
+                    if let Some(p) = &post {
+                        p(net.clone());
+                    }
+                }
+                match HubScan::next(&rx, pending.as_ref().map(|s| s.notice.until)) {
+                    Some(NetHubMsg::User(c)) => cmd = c,
+                    Some(NetHubMsg::Wake) => cmd = Cmd::Refresh,
+                    Some(NetHubMsg::Stop) | None => break,
+                }
+            }
+            if let Some(tok) = net_tok {
+                let _ = NetworkInformation::RemoveNetworkStatusChanged(tok);
+            }
+            for (r, tok) in radio_tokens {
+                let _ = r.RemoveStateChanged(tok);
+            }
+        })
+        .ok();
+
+    if thread.is_none() {
+        let (lock, cvar) = &*done;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
+
+    NetHubHandle { tx, done, thread, hub, activity_id }
+}
+
 pub fn start(post: Post<Net>) -> Sender<Cmd> {
     let (tx, rx) = channel();
     let own = tx.clone();
@@ -504,5 +828,35 @@ mod tests {
         for auth in [DOT11_AUTH_ALGO_RSNA_PSK, DOT11_AUTH_ALGO_WPA_PSK, DOT11_AUTH_ALGO_WPA3_SAE] {
             assert!(profile_for("home", "", auth, DOT11_CIPHER_ALGO_CCMP).is_none());
         }
+    }
+
+    #[test]
+    fn to_power_net_snapshot_maps_battery_and_bounds_lists() {
+        let net = Net {
+            online: true,
+            name: "Office".into(),
+            wireless: true,
+            bars: 4,
+            wifi: Some(true),
+            bluetooth: Some(true),
+            networks: (0..80).map(|i| Wifi { ssid: format!("net-{i}"), ..Default::default() }).collect(),
+            devices: (0..80).map(|i| Bluetooth { name: format!("bt-{i}"), ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        let bat = crate::power::Battery {
+            percent: 82,
+            charging: false,
+            plugged: false,
+            saver: true,
+            minutes: Some(120),
+        };
+        let snap = to_power_net_snapshot(&net, Some(bat));
+        assert!(!snap.on_ac);
+        assert_eq!(snap.battery_pct, Some(82));
+        assert!(snap.saver_on);
+        assert!(snap.wifi_connected);
+        assert_eq!(snap.network_name, "Office");
+        assert_eq!(snap.networks.len(), goat_core::hubs::MAX_WIFI_NETWORKS);
+        assert_eq!(snap.bluetooth_devices.len(), goat_core::hubs::MAX_BLUETOOTH_DEVICES);
     }
 }
