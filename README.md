@@ -143,6 +143,21 @@ Bản mới nằm trong `target\fast`. Lệnh build giữ nguyên bản có sẵ
 
 </details>
 
+## Chữ ký số & Bảo mật
+
+Dịch vụ ký số miễn phí được cung cấp bởi [SignPath.io](https://signpath.io/), chứng chỉ từ [SignPath Foundation](https://signpath.org/) (đang trong quy trình đăng ký/cấu hình cho các bản phát hành chính thức trên [GitHub Releases](https://github.com/hl2802/goat/releases)).
+
+- Chính sách ký số: [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)
+- Chính sách quyền riêng tư: [PRIVACY.md](PRIVACY.md)
+- Chính sách bảo mật: [SECURITY.md](SECURITY.md)
+
+Để xác minh tệp `goat.exe` tải từ GitHub Releases:
+
+```powershell
+Get-AuthenticodeSignature .\goat.exe | Format-List Status, SignerCertificate, TimeStamperCertificate
+Get-FileHash .\goat.exe -Algorithm SHA256
+```
+
 ## Giấy phép
 
 goat dùng [GPL-3.0-only](LICENSE). Giữ các thông báo bản quyền MIT trong [Island](island/LICENSE), [compose](crates/compose/LICENSE-MIT), [motion](crates/motion/LICENSE-MIT) và [shapes](crates/shapes/LICENSE-MIT).

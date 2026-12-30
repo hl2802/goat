@@ -34,4 +34,9 @@
 ## CI / CD Workflows (`.github/workflows/`)
 - `ci.yml`: Automatic Windows x64 check, Clippy, unit tests, release build, and downloadable unsigned CI artifact (`GOAT-<sha>-x64-release`). Does not push to `main` or publish releases.
 - `security.yml`: Weekly and dependency-change `cargo tree -d --locked` + `cargo audit`.
-- `release.yml`: Manual `workflow_dispatch` gated by the `production-release` environment; validates tag == `Cargo.toml` version and produces a release candidate bundle (unsigned until production signing secrets are provisioned by the owner).
+- `release.yml`: Manual `workflow_dispatch` gated by the `production-release` environment; validates tag == `Cargo.toml` version, builds and verifies unsigned metadata/SHA-256, submits the artifact to SignPath (`signpath/github-action-submit-signing-request@v3`) when `SIGNPATH_ORGANIZATION_ID` is configured, verifies the returned Authenticode signature (`SignPath Foundation`) and timestamp, recomputes `SHA256SUMS.txt` on the signed binary, and optionally creates a **draft** GitHub Release (`publish_draft_release=true`).
+
+### SignPath Foundation Configuration (`production-release` environment)
+- **Secret:** `SIGNPATH_API_TOKEN`
+- **Variables:** `SIGNPATH_ORGANIZATION_ID`, `SIGNPATH_PROJECT_SLUG`, `SIGNPATH_SIGNING_POLICY_SLUG`
+- Policy documentation: [CODE_SIGNING_POLICY.md](../../CODE_SIGNING_POLICY.md), [PRIVACY.md](../../PRIVACY.md), [SECURITY.md](../../SECURITY.md).
