@@ -1,5 +1,6 @@
 //! Small helpers shared by the other modules.
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -35,8 +36,18 @@ pub fn take(p: PWSTR) -> String {
     }
 }
 
+static DATA_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Overrides `data_dir()` for this process (used to isolate `--try` sessions).
+pub fn set_data_dir(dir: PathBuf) {
+    let _ = DATA_OVERRIDE.set(dir);
+}
+
 /// `%LOCALAPPDATA%\goat`, or `GOAT_HOME` for tests and portable use.
 pub fn data_dir() -> PathBuf {
+    if let Some(p) = DATA_OVERRIDE.get() {
+        return p.clone();
+    }
     if let Some(p) = std::env::var_os("GOAT_HOME") {
         return p.into();
     }

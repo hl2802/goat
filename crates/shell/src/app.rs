@@ -143,12 +143,21 @@ impl Services {
 /// How it was started.
 #[derive(Clone, Copy, Default)]
 pub struct Run {
-    /// Beside the Windows taskbar: no keys taken, nothing hidden.
+    /// Beside the Windows taskbar: no keys taken, nothing hidden, temp data folder.
     pub trial: bool,
+    /// Real data folder for settings/backup recovery, but no takeover, hotkeys, or clipboard capture.
+    pub safe_mode: bool,
     /// Never take the keyboard; for automatic checks.
     pub hands_off: bool,
     /// Only on these screens: the first is bit 0. None of them means whatever the settings say.
     pub screens: u32,
+}
+
+impl Run {
+    /// True when global hotkeys, taskbar takeover, and clipboard capture must stay off.
+    pub fn restricted(&self) -> bool {
+        self.trial || self.safe_mode
+    }
 }
 
 pub struct App {
@@ -691,7 +700,7 @@ impl App {
                 self.dirty |= topic::APPS | topic::PILL;
             }
             Tick::Update => {
-                if self.st.cfg.general.updates && !self.st.update.busy() {
+                if !self.run.restricted() && self.st.cfg.general.updates && !self.st.update.busy() {
                     crate::update::look(&self.link);
                     self.after(Tick::Update, LOOK);
                 }
@@ -753,7 +762,7 @@ impl App {
             }
             Ev::Shell(code, h) => self.shell(code, h),
             Ev::Clipboard => {
-                if self.st.cfg.feeds.clipboard {
+                if !self.run.restricted() && self.st.cfg.feeds.clipboard {
                     let _ = self.to.clips.send(());
                 }
             }
@@ -794,7 +803,7 @@ impl App {
             }
             Ev::Explorer => {
                 // A new taskbar knows nothing about the old one, nor about our strips.
-                if !self.run.trial {
+                if !self.run.restricted() {
                     taskbar::cover_again();
                 }
                 for s in &mut self.screens {
@@ -998,7 +1007,7 @@ impl App {
                 }
             }
             Msg::Windows(wins::Change::Taskbar) => {
-                if !self.run.trial {
+                if !self.run.restricted() {
                     taskbar::cover();
                     self.after(Tick::Cover, 300);
                 }
@@ -1310,11 +1319,11 @@ impl App {
     }
     fn take_keys(&self) {
         let g = &self.st.cfg.general;
-        let on = !self.run.trial && !self.game;
-        let win_only = !self.run.trial && self.game && g.win_key;
+        let on = !self.run.restricted() && !self.game;
+        let win_only = !self.run.restricted() && self.game && g.win_key;
         keys::WIN_ONLY.store(win_only, Relaxed);
         keys::WIN.store(on && g.win_key, Relaxed);
-        let alt_tab = !self.run.trial && g.alt_tab;
+        let alt_tab = !self.run.restricted() && g.alt_tab;
         keys::ALT_TAB.store(alt_tab, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
         // The list of Windows does the job when ours has nothing to show.
@@ -1331,7 +1340,7 @@ impl App {
     pub fn take_over(&mut self) {
         self.take_keys();
         let g = &self.st.cfg.general;
-        let on = !self.run.trial;
+        let on = !self.run.restricted();
         if on && g.replace_taskbar {
             taskbar::hide();
             self.after(Tick::Cover, 500);
@@ -1349,7 +1358,7 @@ impl App {
     fn reserve(&mut self) {
         let c = &self.st.cfg;
         wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
-        let on = c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.trial;
+        let on = c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.restricted();
         for s in &mut self.screens {
             s.reserve(&self.st, on);
         }
@@ -2223,7 +2232,7 @@ impl App {
         keys::stop();
         tray::stop();
         self.screens.clear();
-        if !self.run.trial {
+        if !self.run.restricted() {
             taskbar::give_back(Duration::from_secs(2));
         }
     }
@@ -2257,7 +2266,8 @@ pub fn start(run: Run) -> Result<()> {
     unsafe { windows::Win32::System::Ole::OleInitialize(None)? };
     let mut app = App::new(run)?;
     if !app.run.hands_off {
-        app.island = Some(goat_island::Island::attach(util::data_dir().join("Island"), app.gfx.drawing_device())
+        let island_dir = util::data_dir().join("Island");
+        app.island = Some(goat_island::Island::attach(island_dir, app.gfx.drawing_device(), app.run.restricted())
             .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?);
     }
     app.main_loop();

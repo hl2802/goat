@@ -1,3 +1,27 @@
+# Build output except the portable download linked in README
 /target/
+/out/*
+!/out/goat.exe
 *.pdb
+*.log
+*.dmp
+__pycache__/
+*.py[cod]
 
+# Local configuration, user data and signing material
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.key
+*.pem
+*.goat
+/crash.txt
+/.vs/
+/.idea/
+
+# Machine-specific work logs
+/docs/engineering/EXECUTION_STATE.md
+/docs/engineering/PROGRESS.md
+/docs/engineering/WORK_PACKAGES.md

@@ -19,7 +19,7 @@
 ## Chạy lần đầu
 
 > [!TIP]
-> Dùng **`--try`** lần đầu để giữ thanh tác vụ và phím tắt của Windows. Nếu nhấp đúp vào `goat.exe`, goat sẽ thay thanh tác vụ theo cài đặt mặc định.
+> Dùng **`--try`** lần đầu để giữ thanh tác vụ và phím tắt của Windows. Bản mới giữ thanh tác vụ Windows theo mặc định trên máy chưa có cấu hình. Để thay thế, mở **Cài đặt → Chung → Thay thế thanh tác vụ** trong chế độ thông thường.
 
 ### Đã tải tệp EXE
 
@@ -39,7 +39,9 @@ cd goat\out
 .\goat.exe --try
 ```
 
-Cả hai cách đều đưa bạn đến thư mục chứa `goat.exe`. Hãy giữ cửa sổ PowerShell này để dùng các lệnh bên dưới.
+Sau khi thử, chạy `.\goat.exe --quit`, rồi mở `.\goat.exe` để dùng cấu hình cá nhân. Muốn tìm goat trong menu Start, chạy `.\goat.exe --install` để cài cho tài khoản Windows hiện tại. Bạn cũng có thể tiếp tục dùng bản portable.
+
+Tệp EXE đi kèm là bản dựng chưa ký. Xem [quy trình biên dịch và kiểm tra](docs/engineering/BUILD_PIPELINE.md) nếu muốn tự tạo bản chạy.
 
 ## Ba việc nên thử
 
@@ -74,10 +76,13 @@ Trong **Chung**, bạn cũng có thể chọn kích thước, đổi ngôn ngữ
 <a id="thoat"></a>
 ## Thoát, đổi chế độ và khôi phục
 
-Để đóng cả hai phần, mở menu của biểu tượng goat trong khay hệ thống và chọn **Quit goat**. Bạn cũng có thể dùng PowerShell trong thư mục chứa tệp EXE.
+Để đóng cả hai phần, nhấn chuột phải vào Dynamic Island và chọn **Quit goat**, hoặc mở **Cài đặt → Giới thiệu → Thoát**. Bạn cũng có thể dùng PowerShell trong thư mục chứa tệp EXE.
 
 | Bạn muốn làm gì? | Lệnh |
 | --- | --- |
+| Xem thông tin chẩn đoán | `.\goat.exe --diagnostics` |
+| Khởi động lại | `.\goat.exe --restart` |
+| Mở cấu hình thật để xử lý sự cố, giữ thanh tác vụ Windows | `.\goat.exe --safe-mode` |
 | Thoát hoàn toàn | `.\goat.exe --quit` |
 | Mở lại ở chế độ thông thường | `.\goat.exe` |
 | Mở cạnh thanh tác vụ Windows | `.\goat.exe --try` |
@@ -104,7 +109,7 @@ Bản portable không cài chứng chỉ hay đăng ký gói MSIX. Nếu Windows
 <details>
 <summary><strong>goat lưu gì trên máy và có thể tắt lịch sử sao chép không?</strong></summary>
 
-Cấu hình chính nằm trong `%LOCALAPPDATA%\goat`. Dynamic Island dùng thư mục con `Island`. Chế độ `--try` vẫn đọc và ghi cấu hình thật. Tệp sao lưu mới có đuôi `.goat` và bạn vẫn có thể chọn bản sao lưu cũ để khôi phục.
+Cấu hình chính nằm trong `%LOCALAPPDATA%\goat`. Dynamic Island dùng thư mục con `Island`. Chế độ `--try` dùng thư mục tạm riêng. Hãy sao lưu và khôi phục trong chế độ thông thường. Tệp `.goat` có thể chứa cấu hình, nội dung ghi chú, lịch và công việc cá nhân. Hãy giữ riêng tệp này. Nếu goat đóng sau khi khôi phục, mở lại để áp dụng dữ liệu.
 
 Hai phần có cài đặt clipboard riêng. Nếu xử lý nội dung nhạy cảm, hãy kiểm tra **Quyền riêng tư** và **Thông báo** của thanh chính, cùng các mục **Tabs** và **Popups** của Island. Để tắt lịch sử sao chép ở cả hai nơi, hãy kiểm tra từng phần.
 
@@ -133,7 +138,7 @@ Bản mới nằm trong `target\fast`. Lệnh build giữ nguyên bản có sẵ
 
 - Thanh tác vụ và Dynamic Island dùng chung luồng giao diện, vòng lặp Windows và thiết bị Direct3D 11. Nếu mất thiết bị đồ họa, bạn có thể cần mở lại goat.
 - Bản MSVC dùng System32 làm thư mục tìm DLL mặc định. Chỉ chạy tệp từ nguồn bạn tin cậy. Dùng `Get-FileHash .\out\goat.exe -Algorithm SHA256` tại thư mục gốc để đối chiếu với bản đã sao chép. Mã băm trùng nhau chỉ xác nhận hai bản giống nhau.
-- Bản portable không tải cập nhật từ dự án gốc. Khi cập nhật `Cargo.lock`, kiểm tra lại cảnh báo RustSec về `chrono` 0.4.46 và `chrono-tz` 0.10.4.
+- Trong **Giới thiệu**, goat có thể kiểm tra phiên bản từ [GitHub Releases](https://github.com/hl2802/goat/releases). Tính năng tự cài bản cập nhật đang tắt. Khi cập nhật `Cargo.lock`, kiểm tra lại cảnh báo RustSec về `chrono` 0.4.46 và `chrono-tz` 0.10.4.
 - Các biến môi trường tùy chọn của thanh chính gồm `GOAT_HOME`, `GOAT_SCREEN` và `GOAT_TEST`.
 
 </details>

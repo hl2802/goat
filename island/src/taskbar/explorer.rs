@@ -29,7 +29,7 @@ pub struct Marker {
 }
 
 impl Marker {
-    pub fn to_text(&self) -> String {
+    pub fn to_text(self) -> String {
         format!("autohide_was={}\n", u8::from(self.autohide_was))
     }
 

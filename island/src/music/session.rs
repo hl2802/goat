@@ -214,11 +214,10 @@ fn init(weak: &Weak<Shared>) -> Result<()> {
         refresh(&w);
         Ok(())
     }))?;
-    if let Some(shared) = weak.upgrade() {
-        if let Ok(mut st) = shared.state.lock() {
+    if let Some(shared) = weak.upgrade()
+        && let Ok(mut st) = shared.state.lock() {
             st.manager = Some(manager);
         }
-    }
     refresh(weak);
     Ok(())
 }

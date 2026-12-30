@@ -10,7 +10,7 @@ use windows::Win32::Graphics::DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCr
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter1, IDXGIDevice, IDXGIDevice3, IDXGIFactory6};
 use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
 use windows::Win32::System::SystemServices::{HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION};
-use windows::Win32::System::WinRT::Composition::ICompositorInterop;
+use windows::Win32::System::WinRT::Composition::{ICompositionGraphicsDeviceInterop, ICompositorInterop};
 use windows::core::{Interface, Result};
 
 #[derive(Clone)]
@@ -77,6 +77,24 @@ impl RenderDevice {
             let graphics = interop.CreateGraphicsDevice(&d2d)?;
 
             Ok(Self { d3d, d2d_factory, d2d, dwrite, compositor, graphics })
+        }
+    }
+
+    /// Rebuilds the D3D11/D2D1 devices and rebinds the existing composition graphics device
+    /// after a device-lost event. Returns `Ok(true)` when a new device was installed.
+    pub fn recover(&mut self) -> Result<bool> {
+        unsafe {
+            if self.d3d.GetDeviceRemovedReason().is_ok() {
+                return Ok(false);
+            }
+            let d3d = create_d3d()?;
+            let dxgi_device: IDXGIDevice = d3d.cast()?;
+            let d2d = self.d2d_factory.CreateDevice(&dxgi_device)?;
+            let interop: ICompositionGraphicsDeviceInterop = self.graphics.cast()?;
+            interop.SetRenderingDevice(&d2d)?;
+            self.d3d = d3d;
+            self.d2d = d2d;
+            Ok(true)
         }
     }
 

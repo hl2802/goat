@@ -277,7 +277,7 @@ impl TaskPanel {
             (Some(g), None) => format!("{g:.0}%"),
             (None, _) => "—".into(),
         };
-        let mem_pct = if s.mem_total > 0 { s.mem_used * 100 / s.mem_total } else { 0 };
+        let mem_pct = (s.mem_used * 100).checked_div(s.mem_total).unwrap_or(0);
         let mut tiles = vec![
             Tile { label: tr("CPU"), value: format!("{:.0}%", s.cpu), points: h.cpu.points(100.0), color: accent },
             Tile { label: tr("RAM"), value: format!("{mem_pct}%"), points: h.mem.points(100.0), color: C_MEM },

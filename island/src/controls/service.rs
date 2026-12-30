@@ -213,7 +213,7 @@ struct Devices {
     list_error: Option<String>,
     /// The connected device's battery as last found (its address, the
     /// battery), filled in by a thread of its own, and when it was asked.
-    bt_battery: Arc<std::sync::Mutex<Option<(String, Option<u8>)>>>,
+    bt_battery: Arc<std::sync::Mutex<BtBattery>>,
     bt_asked: Option<(String, Instant)>,
     /// A battery search is on its way: no second one on top of it.
     bt_busy: Arc<std::sync::atomic::AtomicBool>,
@@ -547,11 +547,14 @@ fn set_energy_saver(on: bool) -> Result<(), String> {
     until(k!("Energy saver"), on, system::energy_saver)
 }
 
+type BtBattery = Option<(String, Option<u8>)>;
+type RadioStateGetter = fn((Option<bool>, Option<bool>)) -> Option<bool>;
+
 fn set_radio(r: &Radios, k: Kind, on: bool) -> Result<(), String> {
     let at = Instant::now();
     r.set(k, on).map_err(|e| e.message().to_string())?;
     log::debug(&format!("{k:?} {on}: Windows took it after {} ms", at.elapsed().as_millis()));
-    let (name, state): (_, fn((Option<bool>, Option<bool>)) -> Option<bool>) = match k {
+    let (name, state): (_, RadioStateGetter) = match k {
         Kind::Wifi => (k!("Wi-Fi"), |s| s.0),
         Kind::Bluetooth => (k!("Bluetooth"), |s| s.1),
     };

@@ -12,7 +12,34 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS};
 
-const UPDATES_ENABLED: bool = false;
+/// Read-only release checks notify users of newer versions on GitHub (`hl2802/goat`).
+pub const CHECK_UPDATES_ENABLED: bool = true;
+/// Automatic binary download and `--handover` replacement remain fail-closed until
+/// signed manifest / Authenticode verification is configured.
+pub const AUTO_INSTALL_ENABLED: bool = false;
+
+/// Parses `--handover <pid> <version>` strictly without executing any path or command.
+pub fn parse_handover_args(pid_str: &str, version_str: &str) -> Option<(u32, String)> {
+    let pid: u32 = pid_str.parse().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    let parts: Vec<&str> = version_str.split('.').collect();
+    if parts.len() != 3 || !parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    Some((pid, version_str.to_string()))
+}
+
+/// Fail-closed handover entry point: validates arguments and refuses to swap binaries
+/// while signed update verification is disabled.
+pub fn handover(pid_str: &str, version_str: &str) -> Result<(), String> {
+    let (_pid, _version) = parse_handover_args(pid_str, version_str).ok_or_else(|| "invalid --handover arguments".to_string())?;
+    if !AUTO_INSTALL_ENABLED {
+        return Err("updates are disabled in this build (signed manifest verification required)".into());
+    }
+    Err("signed handover verification is not configured".into())
+}
 
 /// What came of looking for a new version.
 pub enum Answer {
@@ -46,23 +73,15 @@ pub fn clean_beside(exe: &Path) {
     }
 }
 
-/// GitHub shows a private repository only to those who have signed in, and `gh` has, if it is there.
-/// goat itself never sees a password or a token.
-fn gh(args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new("gh").arg("api").args(args).stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).output().ok()?;
-    out.status.success().then_some(out.stdout)
-}
-
 pub fn look(link: &Link) {
-    // Upstream releases would replace the combined executable with a different program.
-    if !UPDATES_ENABLED {
+    if !CHECK_UPDATES_ENABLED {
         return link.send(Msg::Release(Answer::Nothing));
     }
     let link = link.clone();
     thread("update", move || {
         let path = format!("repos/{REPO}/releases/latest");
         let text = match web::get(&format!("https://api.github.com/{path}")) {
-            Err(e) if web::missing(&e) => Ok(gh(&[&path]).map(|b| String::from_utf8_lossy(&b).into_owned())),
+            Err(e) if web::missing(&e) => Ok(None),
             r => r.map(Some),
         };
         link.send(Msg::Release(match text {
@@ -74,8 +93,8 @@ pub fn look(link: &Link) {
 
 /// Fetch it and put it in place. When that has worked, this program only has to end.
 pub fn fetch(link: &Link, r: Release, trial: bool) {
-    // Upstream releases would replace the combined executable with a different program.
-    if !UPDATES_ENABLED {
+    // Keep auto-install fail-closed until signed verification is configured.
+    if !AUTO_INSTALL_ENABLED {
         return link.send(Msg::Release(Answer::Nothing));
     }
     let link = link.clone();
@@ -93,13 +112,7 @@ fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
             link.send(Msg::Fetched(p as f32 / 100.0));
         }
     };
-    let b = match web::fetch(&r.url, LARGEST as usize, part) {
-        Err(e) if web::missing(&e) => {
-            let path = r.api.strip_prefix("https://api.github.com/").unwrap_or(&r.api);
-            gh(&["-H", "Accept: application/octet-stream", path]).ok_or(e.message())?
-        }
-        b => b.map_err(|e| e.message())?,
-    };
+    let b = web::fetch(&r.url, LARGEST as usize, part).map_err(|e| e.message())?;
     if b.len() as u64 != r.size || sha256(&b) != r.sum {
         return Err(tr("What arrived is not what was published").into());
     }
@@ -167,6 +180,16 @@ fn wait(p: &mut Child, time: Duration) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn handover_args_fail_closed_on_invalid_input_and_disabled_updates() {
+        assert!(parse_handover_args("", "0.6.0").is_none());
+        assert!(parse_handover_args("0", "0.6.0").is_none());
+        assert!(parse_handover_args("1234", "0.6").is_none());
+        assert!(parse_handover_args("1234", "0.6.0;calc").is_none());
+        assert_eq!(parse_handover_args("1234", "0.6.1"), Some((1234, "0.6.1".into())));
+        assert!(handover("1234", "0.6.1").is_err(), "must fail closed while updates are disabled");
+    }
+
     #[test]
     fn names_of_the_files() {
         let exe = Path::new(r"C:\Some.folder\goat.exe");

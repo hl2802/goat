@@ -215,11 +215,10 @@ fn run(asked: &Receiver<(u64, String)>, tx: &EventSender) {
 /// Asks once more with a new connection when the old one is broken (the
 /// search service was restarted).
 fn look(index: &mut Option<Index>, sql: &str) -> Result<Vec<String>> {
-    if let Some(i) = index {
-        if let Ok(found) = i.paths(sql) {
+    if let Some(i) = index
+        && let Ok(found) = i.paths(sql) {
             return Ok(found);
         }
-    }
     *index = None;
     let fresh = Index::open()?;
     let found = fresh.paths(sql)?;

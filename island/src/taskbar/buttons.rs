@@ -1364,7 +1364,7 @@ fn answer_min_rect(lp: isize, button_of: impl FnOnce(isize) -> Option<RectI>) ->
 /// True when a SHELLHOOKINFO at `p` is aligned and lies whole between this
 /// call's own stack frame (`here`) and the top of the thread's stack (`high`).
 fn minrect_on_our_stack(p: usize, here: usize, high: usize) -> bool {
-    p % std::mem::align_of::<SHELLHOOKINFO>() == 0 && p > here && p.checked_add(std::mem::size_of::<SHELLHOOKINFO>()).is_some_and(|end| end <= high)
+    p.is_multiple_of(std::mem::align_of::<SHELLHOOKINFO>()) && p > here && p.checked_add(std::mem::size_of::<SHELLHOOKINFO>()).is_some_and(|end| end <= high)
 }
 
 #[cfg(test)]

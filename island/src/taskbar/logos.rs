@@ -86,7 +86,7 @@ pub fn files(source: &str, px: i32) -> Vec<PathBuf> {
 /// which a light or a dark dock would swallow.
 pub fn stands_alone(px: &[u8]) -> bool {
     let (mut clear, mut seen, mut white, mut black) = (0usize, 0usize, 0usize, 0usize);
-    for p in px.chunks_exact(4) {
+    for p in px.as_chunks::<4>().0 {
         clear += usize::from(p[3] < 16);
         if p[3] >= 128 {
             let of = |c: u8| u32::from(c) * 255 / u32::from(p[3]);

@@ -460,7 +460,7 @@ pub struct ClipboardCfg {
 
 impl Default for ClipboardCfg {
     fn default() -> Self {
-        Self { enabled: true, max_items: 200, capture_private: !crate::store::STORE, paste_on_click: true, skip_apps: Vec::new() }
+        Self { enabled: true, max_items: 200, capture_private: false, paste_on_click: true, skip_apps: Vec::new() }
     }
 }
 

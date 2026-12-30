@@ -412,12 +412,11 @@ pub fn start(job: u64, files: Vec<String>, kind: Kind, to: To, tx: EventSender) 
         let tell = std::sync::Mutex::new((tx.clone(), 0.0f32));
         let progress = |part: f32| {
             // A hundred steps are plenty.
-            if let Ok(mut t) = tell.lock() {
-                if part - t.1 >= 0.01 {
+            if let Ok(mut t) = tell.lock()
+                && part - t.1 >= 0.01 {
                     t.1 = part;
                     t.0.send(AppEvent::Tool(News::Progress { job, part }));
                 }
-            }
         };
         let outcome = convert(&files, kind, to, &flag, &progress);
         *running() = None;

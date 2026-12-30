@@ -363,7 +363,7 @@ pub fn split_dest_entries(entries: &[DestEntry]) -> (Vec<&DestEntry>, Vec<&DestE
     pinned.sort_by_key(|e| e.pin_position);
 
     let mut recent: Vec<&DestEntry> = entries.iter().filter(|e| e.pin_position < 0).collect();
-    recent.sort_by(|a, b| b.last_access.cmp(&a.last_access));
+    recent.sort_by_key(|e| std::cmp::Reverse(e.last_access));
 
     let mut frequent: Vec<&DestEntry> = entries.iter().filter(|e| e.pin_position < 0).collect();
     frequent.sort_by(|a, b| b.access_count.cmp(&a.access_count).then_with(|| b.last_access.cmp(&a.last_access)));
@@ -1289,7 +1289,7 @@ pub fn load_item_icon(dev: &RenderDevice, item: &JumpItem, px: i32) -> Option<ID
             return Some(bmp);
         }
     }
-    let pidl_for_icon = item.icon_pidl.as_deref().or_else(|| match &item.action {
+    let pidl_for_icon = item.icon_pidl.as_deref().or(match &item.action {
         JumpAction::Pidl(p) => Some(p.as_slice()),
         _ => None,
     });
@@ -1395,7 +1395,7 @@ fn read_u64(b: &[u8], at: usize) -> Option<u64> {
 }
 
 fn utf16_slice(b: &[u8]) -> String {
-    let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
     let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
     String::from_utf16_lossy(&units[..end])
 }

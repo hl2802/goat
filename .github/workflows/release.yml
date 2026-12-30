@@ -1,0 +1,61 @@
+name: Release Candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag matching Cargo.toml version (e.g. v0.6.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-candidate:
+    runs-on: windows-2022
+    environment: production-release
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify tag matches workspace version
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $m = Select-String -Path Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $ver = $m.Matches[0].Groups[1].Value
+          if ($env:INPUT_TAG -ne "v$ver") {
+            throw "Tag '$($env:INPUT_TAG)' does not match Cargo.toml version 'v$ver'"
+          }
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-msvc
+
+      - name: Gate check, Clippy, tests, release build
+        shell: pwsh
+        run: |
+          cargo clippy --workspace --locked -- -D warnings
+          cargo test --workspace --locked --profile fast
+          cargo build --locked --release --bin goat
+          .\scripts\verify.ps1 -ExePath .\target\release\goat.exe
+          $h = (Get-FileHash .\target\release\goat.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$h  goat.exe" | Out-File -FilePath .\target\release\SHA256SUMS.txt -Encoding ascii
+
+      - name: Upload release candidate bundle (unsigned until signing key configured)
+        uses: actions/upload-artifact@v4
+        with:
+          name: GOAT-release-candidate-${{ inputs.tag }}-x64
+          retention-days: 30
+          path: |
+            target/release/goat.exe
+            target/release/SHA256SUMS.txt
+            LICENSE
+            CHANGELOG.md

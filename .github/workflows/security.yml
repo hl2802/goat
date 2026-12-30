@@ -1,0 +1,38 @@
+name: Security
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**/Cargo.toml'
+      - 'island/Cargo.toml'
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-audit:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Duplicate crate tree
+        shell: pwsh
+        run: cargo tree -d --locked
+
+      - name: Install and run cargo-audit
+        shell: pwsh
+        run: |
+          cargo install --locked cargo-audit
+          cargo audit

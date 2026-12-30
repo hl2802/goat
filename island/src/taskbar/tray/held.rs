@@ -257,7 +257,7 @@ fn without_backing(w: usize, h: usize, px: Vec<u8>) -> Vec<u8> {
         return px;
     }
     let back = [b, g, r].map(|v| v as f32);
-    px.chunks_exact(4).flat_map(|p| lifted(p, back)).collect()
+    px.as_chunks::<4>().0.iter().flat_map(|p| lifted(p, back)).collect()
 }
 
 /// One pixel lifted off `back`: the least alpha that still gives its colour.

@@ -32,8 +32,6 @@ pub fn watch(pid: u32) {
         let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return taskbar::restore();
         };
-        // Holds almost nothing in memory while it waits.
-        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         let started = util::now();
         WaitForSingleObject(p, INFINITE);
         let mut code = 0;
@@ -50,7 +48,7 @@ pub fn watch(pid: u32) {
     taskbar::settle();
     // Come back after a crash, but not in circles, and not when somebody ended it on purpose.
     let (code, lived) = code;
-    if (code == PANIC || code >= 0xC000_0000) && lived > 60 {
+    if should_restart(code, lived) {
         if let Ok(exe) = std::env::current_exe() {
             let _ = Command::new(exe).spawn();
         }
@@ -98,5 +96,26 @@ pub fn ended(pid: u32, time: Duration) -> bool {
         let gone = WaitForSingleObject(p, time.as_millis() as u32) == WAIT_OBJECT_0;
         let _ = CloseHandle(p);
         gone
+    }
+}
+
+/// Only auto-restart on an unexpected crash after a stable run (prevents crash loops and
+/// never restarts after an explicit user quit or normal exit).
+fn should_restart(code: u32, lived_secs: i64) -> bool {
+    (code == PANIC || code >= 0xC000_0000) && lived_secs > 60
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_never_restarts_normal_exit_or_crash_loop() {
+        assert!(!should_restart(0, 3600));
+        assert!(!should_restart(1, 3600));
+        assert!(!should_restart(PANIC, 10));
+        assert!(!should_restart(0xC000_0005, 60));
+        assert!(should_restart(PANIC, 61));
+        assert!(should_restart(0xC000_0005, 120));
     }
 }

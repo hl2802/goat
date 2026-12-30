@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::fmt;
 
 /// Where releases come from.
-pub const REPO: &str = "example/goat";
+pub const REPO: &str = "hl2802/goat";
 /// The file of a release that is the program.
 const FILE: &str = "goat.exe";
 /// Nothing this program has a reason to be bigger than.
@@ -155,12 +155,12 @@ mod tests {
 
     fn answer(change: impl Fn(&mut Value)) -> Option<Release> {
         let mut v = serde_json::json!({
-            "tag_name": "v0.3.0", "draft": false, "prerelease": false, "html_url": "https://github.com/example/goat/releases/tag/v0.3.0",
+            "tag_name": "v0.3.0", "draft": false, "prerelease": false, "html_url": "https://github.com/hl2802/goat/releases/tag/v0.3.0",
             "body": "## New\r\n\r\n- **Updates** from the [program](https://x.y/z) itself,\r\n  with `notes`\r\n* Second\r\n\r\nThanks!\r\n",
             "assets": [{
                 "name": "goat.exe", "size": 3000000, "digest": "sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
-                "url": "https://api.github.com/repos/example/goat/releases/assets/1",
-                "browser_download_url": "https://github.com/example/goat/releases/download/v0.3.0/goat.exe",
+                "url": "https://api.github.com/repos/hl2802/goat/releases/assets/1",
+                "browser_download_url": "https://github.com/hl2802/goat/releases/download/v0.3.0/goat.exe",
             }],
         });
         change(&mut v);
@@ -192,8 +192,8 @@ mod tests {
         assert_eq!(answer(|v| v["assets"][0]["digest"] = Value::Null), None);
         assert_eq!(answer(|v| v["assets"][0]["digest"] = "sha256:12".into()), None);
         assert_eq!(answer(|v| v["assets"][0]["size"] = (1u64 << 40).into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/example/goat-shell/releases/download/v0.3.0/goat.exe".into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "http://github.com/example/goat/releases/download/v0.3.0/goat.exe".into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/hl2802/goat-shell/releases/download/v0.3.0/goat.exe".into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "http://github.com/hl2802/goat/releases/download/v0.3.0/goat.exe".into()), None);
         assert_eq!(read(r#"{"message": "Not Found"}"#), None);
     }
     #[test]

@@ -104,7 +104,7 @@ pub fn grab(at: RectI) -> Result<Shot> {
         ReleaseDC(None, screen);
         let mut px = copied?;
         // GDI leaves the fourth byte at anything.
-        px.chunks_exact_mut(4).for_each(|p| p[3] = 0xFF);
+        px.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 0xFF);
         Ok(Shot { at, px })
     }
 }
@@ -218,7 +218,7 @@ pub fn save(shot: Shot, tx: EventSender) {
 /// The newest of `files` (with when they were changed) first, pictures only.
 fn newest(mut files: Vec<(PathBuf, std::time::SystemTime)>) -> Vec<PathBuf> {
     files.retain(|(p, _)| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")));
-    files.sort_by(|a, b| b.1.cmp(&a.1));
+    files.sort_by_key(|a| std::cmp::Reverse(a.1));
     files.into_iter().map(|(p, _)| p).collect()
 }
 

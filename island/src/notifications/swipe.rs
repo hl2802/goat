@@ -64,7 +64,7 @@ impl Swipe {
 
     /// Where the list is scrolled to, while dragged up or down.
     pub fn scroll(&self) -> Option<f32> {
-        (self.way == Some(Way::Along)).then(|| self.scroll_from - (self.now.1 - self.from.1))
+        (self.way == Some(Way::Along)).then_some(self.scroll_from - (self.now.1 - self.from.1))
     }
 
     pub fn end(&self) -> Lift {

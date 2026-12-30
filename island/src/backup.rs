@@ -43,6 +43,10 @@ const REMINDERS: &str = "reminders.json";
 /// Not in a backup, but its settings say how long this is kept.
 const SCREEN_TIME: &str = "screentime.json";
 const FILES: [&str; 4] = [SETTINGS, NOTES, TASKS, REMINDERS];
+const SHELL_EVENTS: &str = "events.json";
+const SHELL_DIR: &str = "shell";
+/// Non-sensitive shell files included in unified backups (excludes stash/clipboard and screen time).
+const SHELL_FILES: [&str; 3] = [SETTINGS, TASKS, SHELL_EVENTS];
 
 /// The backup that waits for the next start.
 const WAITING: &str = "restore.json";
@@ -52,6 +56,18 @@ const BEFORE: &str = "before-restore";
 const KEPT: usize = 5;
 /// How long the copy that asked may take to end.
 const ENDING: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShellBackup {
+    /// Raw text of the shell `config.toml`.
+    settings: String,
+    /// Raw JSON array from shell `todos.json` (None when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    todos: Option<String>,
+    /// Raw JSON array from shell `events.json` (None when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    events: Option<String>,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Backup {
@@ -64,6 +80,9 @@ pub struct Backup {
     notes: Vec<Note>,
     tasks: Vec<Todo>,
     reminders: Vec<Reminder>,
+    /// Optional shell data for combined goat backups; absent in legacy Island-only backups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shell: Option<ShellBackup>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -120,8 +139,33 @@ pub fn forget() {
     }
 }
 
-/// What the data folder `dir` holds now.
-fn collect(dir: &Path) -> io::Result<Backup> {
+fn read_optional_text(path: PathBuf) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn collect_shell(shell_dir: &Path) -> io::Result<ShellBackup> {
+    let settings = read_optional_text(shell_dir.join(SETTINGS))?.unwrap_or_default();
+    let todos = read_optional_text(shell_dir.join(TASKS))?;
+    let events = read_optional_text(shell_dir.join(SHELL_EVENTS))?;
+    Ok(ShellBackup { settings, todos, events })
+}
+
+fn shell_backup_valid(s: &ShellBackup) -> bool {
+    if !s.settings.is_empty() && toml::from_str::<toml::Table>(&s.settings).is_err() {
+        return false;
+    }
+    let valid_json_list = |o: &Option<String>| {
+        o.as_deref().is_none_or(|t| matches!(serde_json::from_str::<serde_json::Value>(t), Ok(serde_json::Value::Array(_))))
+    };
+    valid_json_list(&s.todos) && valid_json_list(&s.events)
+}
+
+/// What the data folder `dir` (and optional `shell_dir`) holds now.
+fn collect_with_shell(dir: &Path, shell_dir: Option<&Path>) -> io::Result<Backup> {
     // A file that is there but can't be read must not end up as "nothing".
     fn list<T: serde::de::DeserializeOwned>(file: PathBuf) -> io::Result<Vec<T>> {
         match kept::read(&file) {
@@ -130,9 +174,10 @@ fn collect(dir: &Path) -> io::Result<Backup> {
             Err(e) => Err(e),
         }
     }
-    let settings = match std::fs::read_to_string(dir.join(SETTINGS)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        other => other?,
+    let settings = read_optional_text(dir.join(SETTINGS))?.unwrap_or_default();
+    let shell = match shell_dir {
+        Some(s) => Some(collect_shell(s)?),
+        None => None,
     };
     Ok(Backup {
         about: ABOUT.into(),
@@ -142,13 +187,21 @@ fn collect(dir: &Path) -> io::Result<Backup> {
         notes: list(dir.join(NOTES))?,
         tasks: list(dir.join(TASKS))?,
         reminders: list(dir.join(REMINDERS))?,
+        shell,
     })
+}
+
+/// What the data folder `dir` holds now.
+fn collect(dir: &Path) -> io::Result<Backup> {
+    let shell_dir = crate::is_goat_island().then(|| dir.parent()).flatten();
+    collect_with_shell(dir, shell_dir)
 }
 
 /// A backup as read from a file: whole and understood, or not at all.
 fn parse(bytes: &[u8]) -> Option<Backup> {
     let b: Backup = serde_json::from_slice(bytes).map_err(|e| log::debug(&format!("backup: {e}"))).ok()?;
-    let good = b.format == FORMAT && crate::config::parse(&b.settings).map_err(|e| log::debug(&format!("backup: {e}"))).is_ok();
+    let shell_ok = b.shell.as_ref().is_none_or(shell_backup_valid);
+    let good = b.format == FORMAT && shell_ok && crate::config::parse(&b.settings).map_err(|e| log::debug(&format!("backup: {e}"))).is_ok();
     good.then_some(b)
 }
 
@@ -171,6 +224,13 @@ fn stage(dir: &Path, backup: Backup, pid: u32) -> io::Result<()> {
     std::fs::create_dir(&folder)?;
     for name in FILES {
         copy_or_remove(&dir.join(name), &folder.join(name))?;
+    }
+    if crate::is_goat_island() && let Some(shell_dir) = dir.parent() {
+        let saved_shell = folder.join(SHELL_DIR);
+        std::fs::create_dir(&saved_shell)?;
+        for name in SHELL_FILES {
+            copy_or_remove(&shell_dir.join(name), &saved_shell.join(name))?;
+        }
     }
     kept::save(&dir.join(WAITING), &Waiting { pid, before: before.to_string(), backup })?;
     names.push(before);
@@ -226,12 +286,33 @@ fn settings_for(dir: &Path, backup: &str) -> io::Result<String> {
     Ok(all.to_string())
 }
 
+fn put_shell(shell_dir: &Path, s: &ShellBackup) -> io::Result<()> {
+    if !s.settings.is_empty() {
+        kept::write_plain(&shell_dir.join(SETTINGS), s.settings.as_bytes())?;
+    }
+    if let Some(todos) = &s.todos {
+        kept::write_plain(&shell_dir.join(TASKS), todos.as_bytes())?;
+    }
+    if let Some(events) = &s.events {
+        kept::write_plain(&shell_dir.join(SHELL_EVENTS), events.as_bytes())?;
+    }
+    Ok(())
+}
+
 fn put(dir: &Path, b: &Backup) -> io::Result<()> {
+    put_mode(dir, b, crate::is_goat_island())
+}
+
+fn put_mode(dir: &Path, b: &Backup, combined: bool) -> io::Result<()> {
     let settings = settings_for(dir, &b.settings)?;
     kept::save(&dir.join(NOTES), &b.notes)?;
     kept::save(&dir.join(TASKS), &b.tasks)?;
     kept::save(&dir.join(REMINDERS), &b.reminders)?;
-    kept::write_plain(&dir.join(SETTINGS), settings.as_bytes())
+    kept::write_plain(&dir.join(SETTINGS), settings.as_bytes())?;
+    if combined && let (Some(shell_dir), Some(shell)) = (dir.parent(), &b.shell) {
+        put_shell(shell_dir, shell)?;
+    }
+    Ok(())
 }
 
 /// At the start: puts a waiting backup in place.
@@ -239,8 +320,18 @@ pub fn finish() {
     finish_in(&data_dir());
 }
 
+/// Applies any staged backup in `dir` (and its parent shell data folder when `combined` is true).
+/// Idempotent: returns `false` when no `restore.json` is waiting.
+pub fn finish_bootstrap(dir: &Path) -> bool {
+    finish_in_mode(dir, true)
+}
+
 /// True when there was one.
 fn finish_in(dir: &Path) -> bool {
+    finish_in_mode(dir, crate::is_goat_island())
+}
+
+fn finish_in_mode(dir: &Path, combined: bool) -> bool {
     let file = dir.join(WAITING);
     if !file.exists() {
         return false;
@@ -249,7 +340,7 @@ fn finish_in(dir: &Path) -> bool {
     let done = waiting.is_some_and(|w| {
         // It may still write its own notes as it goes.
         wait_for_end(w.pid);
-        match put(dir, &w.backup) {
+        match put_mode(dir, &w.backup, combined) {
             Ok(()) => true,
             Err(e) => {
                 log::debug(&format!("restoring failed: {e}"));
@@ -257,6 +348,14 @@ fn finish_in(dir: &Path) -> bool {
                 for name in FILES {
                     if let Err(e) = copy_or_remove(&dir.join(BEFORE).join(&w.before).join(name), &dir.join(name)) {
                         log::debug(&format!("{name} couldn't be put back: {e}"));
+                    }
+                }
+                let saved_shell = dir.join(BEFORE).join(&w.before).join(SHELL_DIR);
+                if saved_shell.exists() && let Some(shell_dir) = dir.parent() {
+                    for name in SHELL_FILES {
+                        if let Err(e) = copy_or_remove(&saved_shell.join(name), &shell_dir.join(name)) {
+                            log::debug(&format!("shell/{name} couldn't be put back: {e}"));
+                        }
                     }
                 }
                 false
@@ -514,6 +613,46 @@ mod tests {
         let b = collect(&d).unwrap();
         assert!(b.settings.is_empty() && b.notes.is_empty() && b.tasks.is_empty() && b.reminders.is_empty());
         assert_eq!(parse(&serde_json::to_vec(&b).unwrap()), Some(b));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn shell_backup_round_trips_and_excludes_sensitive_files() {
+        let shell = folder("shell-src");
+        let island = shell.join("Island");
+        std::fs::create_dir_all(&island).unwrap();
+        fill(&island, "theme = \"black\"", "note");
+        std::fs::write(shell.join(SETTINGS), "[general]\nreplace_taskbar = false\n").unwrap();
+        std::fs::write(shell.join(TASKS), r#"[{"text":"buy milk","done":false,"day":"2026-12-30"}]"#).unwrap();
+        std::fs::write(shell.join(SHELL_EVENTS), r#"[]"#).unwrap();
+        // Sensitive / ephemeral files must not be included in backups.
+        std::fs::write(shell.join("stash.json"), r#"{"secret":"never"}"#).unwrap();
+        std::fs::write(shell.join("screen.json"), r#"{"days":{}}"#).unwrap();
+
+        let b = collect_with_shell(&island, Some(&shell)).unwrap();
+        let bytes = serde_json::to_vec(&b).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("never"));
+        let parsed = parse(&bytes).expect("unified backup should parse");
+        assert_eq!(parsed.shell, b.shell);
+
+        let dst_shell = folder("shell-dst");
+        put_shell(&dst_shell, parsed.shell.as_ref().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(dst_shell.join(SETTINGS)).unwrap(), "[general]\nreplace_taskbar = false\n");
+        assert!(!dst_shell.join("stash.json").exists());
+        assert!(!dst_shell.join("screen.json").exists());
+        std::fs::remove_dir_all(shell).unwrap();
+        std::fs::remove_dir_all(dst_shell).unwrap();
+    }
+
+    #[test]
+    fn shell_backup_rejects_invalid_toml_or_json() {
+        let d = folder("shell-bad");
+        fill(&d, "theme = \"black\"", "x");
+        let mut b = collect_with_shell(&d, None).unwrap();
+        b.shell = Some(ShellBackup { settings: "[broken".into(), todos: None, events: None });
+        assert!(parse(&serde_json::to_vec(&b).unwrap()).is_none());
+        b.shell = Some(ShellBackup { settings: String::new(), todos: Some("{}".into()), events: None });
+        assert!(parse(&serde_json::to_vec(&b).unwrap()).is_none());
         std::fs::remove_dir_all(d).unwrap();
     }
 }

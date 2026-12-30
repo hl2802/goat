@@ -55,18 +55,30 @@ use windows::System::DispatcherQueueController;
 use windows::core::Result;
 
 static GOAT_DATA: OnceLock<PathBuf> = OnceLock::new();
+static TRIAL: OnceLock<bool> = OnceLock::new();
 
 fn is_goat_island() -> bool {
     GOAT_DATA.get().is_some()
+}
+
+pub(crate) fn is_trial() -> bool {
+    TRIAL.get().copied().unwrap_or(false)
+}
+
+/// Applies any pending unified backup restore in `island_dir` (and its parent shell dir)
+/// before the shell loads `config.toml`. Safe to call even when `Island` is not yet attached.
+pub fn finish_pending_restore(island_dir: &std::path::Path) -> bool {
+    backup::finish_bootstrap(island_dir)
 }
 
 /// Owned by the shell's STA thread, which already pumps messages and owns the dispatcher.
 pub struct Island(HWND);
 
 impl Island {
-    pub fn attach(dir: PathBuf, device: shell_windows::Win32::Graphics::Direct3D11::ID3D11Device) -> std::result::Result<Self, String> {
+    pub fn attach(dir: PathBuf, device: shell_windows::Win32::Graphics::Direct3D11::ID3D11Device, restricted: bool) -> std::result::Result<Self, String> {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         GOAT_DATA.set(dir).map_err(|_| "Island already initialized")?;
+        let _ = TRIAL.set(restricted);
         backup::finish();
         let (cfg, text, error) = app::load_startup_config();
         if let Some(e) = error {

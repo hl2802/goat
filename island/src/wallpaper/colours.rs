@@ -30,7 +30,7 @@ static SEEN: Mutex<Option<(String, Option<SystemTime>)>> = Mutex::new(None);
 fn main_hue(bgra: &[u8]) -> Option<(f32, f32)> {
     let mut boxes = [(0f32, 0f32, 0f32, 0f32); BOXES];
     let mut n = 0f32;
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0 {
         let (h, s, v) = rgb_to_hsv(f32::from(px[2]) / 255.0, f32::from(px[1]) / 255.0, f32::from(px[0]) / 255.0);
         let w = s * v;
         let b = &mut boxes[(h / 360.0 * BOXES as f32) as usize % BOXES];

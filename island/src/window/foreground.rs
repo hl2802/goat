@@ -152,11 +152,10 @@ fn post() {
 fn rehook_location_for(hint: Option<HWND>) {
     unsafe {
         let mut fg = GetForegroundWindow();
-        if fg.0.is_null() {
-            if let Some(h) = hint {
+        if fg.0.is_null()
+            && let Some(h) = hint {
                 fg = h;
             }
-        }
         let mut pid = 0u32;
         if !fg.0.is_null() {
             GetWindowThreadProcessId(fg, Some(&mut pid));

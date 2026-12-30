@@ -117,7 +117,11 @@ impl<I: Clone> TrayStore<I> {
     /// Drops the icons whose window isn't `alive`; whether there were any.
     pub fn remove_dead(&mut self, alive: impl Fn(u32) -> bool) -> bool {
         let dead: Vec<u32> = self.icons.iter().map(|t| t.hwnd).filter(|h| !alive(*h)).collect();
-        dead.into_iter().fold(false, |any, h| self.remove_window(h) || any)
+        let mut removed = false;
+        for h in dead {
+            removed |= self.remove_window(h);
+        }
+        removed
     }
 
     /// Drops the icons of a window that is gone; whether there were any.

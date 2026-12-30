@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-build-and-test:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+
+      - name: Record toolchain
+        shell: pwsh
+        run: |
+          rustc -Vv
+          cargo -V
+
+      - name: Workspace check & Clippy
+        shell: pwsh
+        run: |
+          cargo check --workspace --locked
+          cargo clippy --workspace --locked -- -D warnings
+
+      - name: Workspace unit tests
+        shell: pwsh
+        run: cargo test --workspace --locked --profile fast
+
+      - name: Build release candidate
+        shell: pwsh
+        run: |
+          cargo build --locked --release --bin goat
+          .\scripts\verify.ps1 -ExePath .\target\release\goat.exe
+          $h = (Get-FileHash .\target\release\goat.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$h  goat.exe" | Out-File -FilePath .\target\release\SHA256SUMS.txt -Encoding ascii
+
+      - name: Upload CI candidate artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GOAT-${{ github.sha }}-x64-release
+          retention-days: 14
+          path: |
+            target/release/goat.exe
+            target/release/SHA256SUMS.txt
+            LICENSE

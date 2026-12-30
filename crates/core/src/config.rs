@@ -308,7 +308,7 @@ impl Default for General {
             language: crate::i18n::AUTO.into(),
             name: String::new(),
             size: Size::Normal,
-            replace_taskbar: true,
+            replace_taskbar: false,
             win_key: true,
             alt_tab: true,
             media_keys: true,

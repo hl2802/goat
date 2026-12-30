@@ -120,6 +120,7 @@ fn made(out: &Path, stem: &str) -> std::io::Result<Vec<Made>> {
 }
 
 /// Makes `to` out of `file`, into the empty folder `out`.
+#[allow(clippy::too_many_arguments)]
 pub fn make(kind: Kind, file: &Path, to: To, out: &Path, settings: &Path, stop: &AtomicBool, limit: Duration, wait: &dyn Fn(Duration)) -> Result<Vec<Made>, String> {
     let program = program().ok_or(crate::i18n::tr("LibreOffice isn't there any more"))?;
     run(&program, kind, file, to, out, settings, stop, limit, wait)

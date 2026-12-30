@@ -78,7 +78,7 @@ pub fn draw(ui: &mut Ui) {
         if h > 0.0 {
             ui.out.body = Some((a, h));
         }
-        if !u.busy() {
+        if !u.busy() && (!newer || crate::update::AUTO_INSTALL_ENABLED) {
             let label = tr("All changes");
             let w = ui.p.measure(label, 13.0, 600) + 26.0;
             // The words, not the invisible button, line up with what is above.
@@ -111,7 +111,11 @@ pub fn draw(ui: &mut Ui) {
         foot.cut_right(6.0);
     };
     if newer {
-        last(if matches!(u.stage, Stage::Failed(_)) { tr("Try again") } else { tr("Update now") }, Kind::Primary, Act::Update);
+        if crate::update::AUTO_INSTALL_ENABLED {
+            last(if matches!(u.stage, Stage::Failed(_)) { tr("Try again") } else { tr("Update now") }, Kind::Primary, Act::Update);
+        } else if let Some(r) = &u.release {
+            last(tr("All changes"), Kind::Primary, Act::Url(r.page.clone()));
+        }
         last(tr("Not now"), Kind::Quiet, Act::Close);
     } else {
         last(tr("Close"), Kind::Normal, Act::Close);

@@ -26,6 +26,11 @@ const OPEN_RETRY_MS: u64 = 50;
 const DIB_HEADER: usize = 40;
 const BMP_FILE_HEADER: usize = 14;
 const BI_BITFIELDS: u32 = 3;
+/// Upper bounds checked before copying clipboard payloads into process memory.
+const MAX_META_BYTES: usize = 16;
+const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_FILES: u32 = 2_000;
 
 /// What to do with a clipboard change: `None` to ignore it, otherwise
 /// whether it is private (a password manager or an app that opted out of
@@ -149,12 +154,15 @@ fn open(hwnd: HWND) -> bool {
     false
 }
 
-/// Bytes of a clipboard format (the clipboard must be open).
-fn bytes_of(fmt: u32) -> Option<Vec<u8>> {
+/// Bytes of a clipboard format (the clipboard must be open), bounded by `max_bytes`.
+fn bytes_of(fmt: u32, max_bytes: usize) -> Option<Vec<u8>> {
     unsafe {
         let h = GetClipboardData(fmt).ok()?;
         let g = HGLOBAL(h.0);
         let size = GlobalSize(g);
+        if size == 0 || size > max_bytes {
+            return None;
+        }
         let p = GlobalLock(g) as *const u8;
         if p.is_null() {
             return None;
@@ -187,10 +195,13 @@ fn files() -> Option<Vec<String>> {
     Some(files_in(HDROP(h.0))).filter(|f| !f.is_empty())
 }
 
-/// The paths in a `CF_HDROP` payload.
+/// The paths in a `CF_HDROP` payload (empty if the count exceeds `MAX_FILES`).
 pub fn files_in(drop: HDROP) -> Vec<String> {
     unsafe {
         let n = DragQueryFileW(drop, u32::MAX, None);
+        if n > MAX_FILES {
+            return Vec::new();
+        }
         let one = |i: u32| {
             let len = DragQueryFileW(drop, i, None) as usize;
             let mut buf = vec![0u16; len + 1];
@@ -202,34 +213,51 @@ pub fn files_in(drop: HDROP) -> Vec<String> {
 }
 
 fn text() -> Option<String> {
-    let b = bytes_of(CF_UNICODETEXT.0 as u32)?;
-    let wide: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+    let b = bytes_of(CF_UNICODETEXT.0 as u32, MAX_TEXT_BYTES)?;
+    let wide: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
     Some(String::from_utf16_lossy(&wide))
 }
 
-fn read_open(paused: bool, keep_private: bool, skip: &[String]) -> Option<(Captured, bool, Option<String>)> {
-    let can = format("CanIncludeInClipboardHistory");
-    let can_include = unsafe { IsClipboardFormatAvailable(can) }
+fn read_dword_format(name: &str) -> Option<u32> {
+    let fmt = format(name);
+    unsafe { IsClipboardFormatAvailable(fmt) }
         .is_ok()
-        .then(|| bytes_of(can))
+        .then(|| bytes_of(fmt, MAX_META_BYTES))
         .flatten()
-        .and_then(|b| b.get(..4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])));
+        .and_then(|b| b.get(..4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])))
+}
+
+/// Combines Windows history and cloud-upload opt-out flags into a single `can_include` value.
+pub fn combine_policy_flags(can_include: Option<u32>, can_upload: Option<u32>) -> Option<u32> {
+    if can_include == Some(0) || can_upload == Some(0) {
+        Some(0)
+    } else {
+        can_include
+    }
+}
+
+fn read_open(paused: bool, keep_private: bool, skip: &[String]) -> Option<(Captured, bool, Option<String>)> {
+    let can_include = combine_policy_flags(read_dword_format("CanIncludeInClipboardHistory"), read_dword_format("CanUploadToCloudClipboard"));
     let private = capture_decision(paused, &format_names(), can_include, keep_private)?;
     let has = |f: u32| unsafe { IsClipboardFormatAvailable(f) }.is_ok();
     let png = format("PNG");
+    let app = owner_app();
+    let is_image = !has(CF_HDROP.0 as u32) && (has(png) || has(CF_DIB.0 as u32));
+    if !keep_copy(app.as_deref(), is_image, skip) {
+        return None;
+    }
     let got = if has(CF_HDROP.0 as u32) {
         files().map(Captured::Files)
     } else if has(png) {
-        bytes_of(png).map(Captured::Image)
+        bytes_of(png, MAX_IMAGE_BYTES).map(Captured::Image)
     } else if has(CF_DIB.0 as u32) {
-        bytes_of(CF_DIB.0 as u32).and_then(|d| bmp_from_dib(&d)).map(Captured::Image)
+        bytes_of(CF_DIB.0 as u32, MAX_IMAGE_BYTES).and_then(|d| bmp_from_dib(&d)).map(Captured::Image)
     } else if has(CF_UNICODETEXT.0 as u32) {
         text().map(Captured::Text)
     } else {
         None
     };
-    let app = owner_app();
-    got.filter(|c| keep_copy(app.as_deref(), matches!(c, Captured::Image(_)), skip)).map(|c| (c, private, app))
+    got.map(|c| (c, private, app))
 }
 
 /// Whether there is text to paste.
@@ -417,6 +445,15 @@ mod tests {
         assert_eq!(capture_decision(false, &[], Some(0), true), Some(true));
         assert_eq!(capture_decision(false, &[], Some(0), false), None);
         assert_eq!(capture_decision(false, &[], Some(1), false), Some(false));
+    }
+
+    #[test]
+    fn cloud_upload_opt_out_marks_copy_private() {
+        assert_eq!(combine_policy_flags(None, Some(0)), Some(0));
+        assert_eq!(combine_policy_flags(Some(1), Some(0)), Some(0));
+        assert_eq!(combine_policy_flags(Some(1), Some(1)), Some(1));
+        assert_eq!(combine_policy_flags(Some(0), None), Some(0));
+        assert_eq!(capture_decision(false, &[], combine_policy_flags(None, Some(0)), false), None);
     }
 
     #[test]

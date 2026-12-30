@@ -388,7 +388,7 @@ pub fn wifi_change(before: Option<&str>, now: Option<&str>) -> Option<(String, b
 /// the first is only noted.
 pub fn wifi_step(last: &mut Option<Option<String>>, now: Option<Option<String>>) -> Option<(String, bool)> {
     let now = now?;
-    let Some(before) = last.replace(now.clone()) else { return None };
+    let before = last.replace(now.clone())?;
     wifi_change(before.as_deref(), now.as_deref())
 }
 

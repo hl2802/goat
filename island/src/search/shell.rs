@@ -103,11 +103,10 @@ fn apps() -> Result<Vec<AppItem>> {
             items.Next(&mut next, Some(&mut got))?;
             let Some(item) = next[0].take().filter(|_| got == 1) else { break };
             let both = (name_of(&item, SIGDN_NORMALDISPLAY), name_of(&item, SIGDN_PARENTRELATIVEPARSING));
-            if let (Some(name), Some(id)) = both {
-                if valid_app_id(&id) {
+            if let (Some(name), Some(id)) = both
+                && valid_app_id(&id) {
                     out.push(AppItem { name, id });
                 }
-            }
         }
     }
     Ok(out)

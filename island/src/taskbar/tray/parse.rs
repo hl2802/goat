@@ -138,7 +138,7 @@ fn text_at(b: &[u8], off: usize, max: usize) -> String {
     let units: Vec<u16> = b
         .get(off..)
         .unwrap_or_default()
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .take(max)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .take_while(|&u| u != 0)

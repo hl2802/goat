@@ -73,12 +73,14 @@ enum Family {
     Mono,
 }
 
+type FormatKey = (u32, u16, Family, Align, bool, Lang, bool);
+
 /// Text formats are cached by (size, weight, family, align, single line,
 /// language): the language's locale picks the glyphs DirectWrite falls back to.
 #[derive(Default)]
 pub struct TextCache {
     logo: std::cell::OnceCell<ID2D1Bitmap1>,
-    formats: RefCell<HashMap<(u32, u16, Family, Align, bool, Lang, bool), IDWriteTextFormat>>,
+    formats: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
 }
 
 fn d2d_color(c: Rgba) -> D2D1_COLOR_F {
@@ -408,7 +410,7 @@ impl Painter<'_> {
             p.ctx.GetTransform(&mut t);
             let px = bmp.GetPixelSize();
             let r = r.centred_pixels(px.width, px.height, t.m11);
-            let _ = p.ctx.DrawBitmap(bmp, Some(&d2d_rect(r)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+            p.ctx.DrawBitmap(bmp, Some(&d2d_rect(r)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
         });
     }
 
@@ -427,7 +429,7 @@ impl Painter<'_> {
     /// Draws a bitmap scaled to exactly `r`.
     pub fn scaled_image(&mut self, bmp: &ID2D1Bitmap1, r: RectF) {
         self.upright(r, |p, r| unsafe {
-            let _ = p.ctx.DrawBitmap(bmp, Some(&d2d_rect(r)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+            p.ctx.DrawBitmap(bmp, Some(&d2d_rect(r)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
         });
     }
 
@@ -516,11 +518,10 @@ impl Painter<'_> {
         let mut area = pts.clone();
         area.push(Vector2 { x: right, y: bottom });
         area.push(Vector2 { x: pts[0].x, y: bottom });
-        if let Some(fill) = self.fade_brush(r, c) {
-            if let Some(geo) = self.geometry(&area, true) {
+        if let Some(fill) = self.fade_brush(r, c)
+            && let Some(geo) = self.geometry(&area, true) {
                 unsafe { self.ctx.FillGeometry(&geo, &fill, None) }
             }
-        }
         self.stroke(&pts, 1.6, c);
         let end = pts[last];
         self.circle(end.x, end.y, 2.4, c);

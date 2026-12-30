@@ -469,7 +469,13 @@ fn rows(l: &mut List, p: Page) {
         Page::About => {
             l.section(goat_core::APP);
             let title = format!("{} {}", tr("Version"), Version::own());
-            let _ = l.row(&title, "goat", 0.0);
+            let (sub, label) = if let Some(r) = st.update.newer() {
+                (tr("New version"), tr("Update to {}").replace("{}", &r.version.to_string()))
+            } else {
+                ("goat", tr("Look for new versions").into())
+            };
+            l.button(&title, sub, &label, Act::Open(What::Update));
+            l.toggle(tr("Look for new versions"), "", cfg.general.updates, |c| c.general.updates ^= true);
             l.note(tr("Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));
             l.button(tr("Quit"), tr("The Windows taskbar comes back at once"), tr("Quit"), Act::Quit);
         }

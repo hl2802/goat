@@ -212,7 +212,7 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 LAST_VOICE_CHORD_UP_MS.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
             }
         }
-        if matches!(take_key(vk, true), Some(_)) && is_down {
+        if take_key(vk, true).is_some() && is_down {
             LAST_VOLUME_KEY_MS.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
         }
         if let Some(key) = take_key(vk, TAKING.load(Ordering::Relaxed)) {

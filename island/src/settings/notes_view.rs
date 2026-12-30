@@ -40,6 +40,7 @@ struct Piece {
 
 /// Draws the chips from `y` and the notes of `releases[shown]` under them,
 /// `w` wide. The height it took.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(p: &mut Painter, ptr: &Pointer, x: f32, y: f32, w: f32, releases: &[Release], shown: usize, hits: &mut Vec<(RectF, NotesHit)>) -> f32 {
     let top = y;
     let y = chips(p, ptr, x, y, w, releases, shown, hits);

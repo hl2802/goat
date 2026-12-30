@@ -28,12 +28,16 @@ use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::UI::HiDpi::*;
 
 const HELP: &str = "goat [option]
-  (nothing)     start, or open the settings of the running copy
-  --try         start beside the Windows taskbar: nothing is hidden, no keys are taken
-  --quit        end the running copy
-  --restore     bring the Windows taskbar back
-  --install     copy to your programs, with a shortcut
-  --uninstall   remove that copy
+  (nothing)            start, or open the settings of the running copy
+  --try                start beside the Windows taskbar: nothing is hidden, no keys are taken
+  --safe-mode          minimal mode: no taskbar takeover, global hotkeys, or clipboard capture
+  --restart            gracefully stop the running copy and start a fresh instance
+  --diagnostics        print a redacted diagnostic summary without modifying system state
+  --reset-settings --yes  back up and reset config.toml files (preserves notes and tasks)
+  --quit               end the running copy
+  --restore            bring the Windows taskbar back
+  --install            copy to your programs, with a shortcut
+  --uninstall          remove that copy
   --version";
 
 /// How long to wait for Explorer where there is nothing else to do.
@@ -43,7 +47,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
     let first = arg(0);
-    if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version") {
+    if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version" | "--diagnostics" | "--reset-settings" | "--handover") {
         // A program without a console can still write to the one it was started from.
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
@@ -58,7 +62,21 @@ fn main() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     goat_core::i18n::set_language(util::system_look().language);
     match first {
-        "" | "--try" => run(first == "--try"),
+        "" | "--try" | "--safe-mode" => run(first == "--try", first == "--safe-mode"),
+        "--restart" => {
+            if let Some(pid) = win::call(win::Call::Quit) {
+                guard::ended(pid, Duration::from_secs(10));
+            }
+            run(false, arg(1) == "--safe-mode");
+        }
+        "--diagnostics" => println!("{}", diagnostics_report(&util::data_dir())),
+        "--reset-settings" => {
+            if let Err(e) = reset_settings_in(&util::data_dir(), arg(1) == "--yes") {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+            println!("Settings backed up and reset. Start goat to apply defaults.");
+        }
         "--render" => {
             if let Err(e) = render::run(&args[1..]) {
                 eprintln!("{e}");
@@ -77,6 +95,12 @@ fn main() {
         "--install" => end(install::install()),
         "--uninstall" => end(install::uninstall()),
         "--claude-statusline" => install::claude_line(),
+        "--handover" => {
+            if let Err(e) = update::handover(arg(1), arg(2)) {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
         "--version" => println!("{} {}", goat_core::APP, env!("CARGO_PKG_VERSION")),
         "--help" | "-h" | "/?" => println!("{HELP}"),
         other => {
@@ -86,7 +110,20 @@ fn main() {
     }
 }
 
-fn run(trial: bool) {
+// Only remove a directory that this process created exclusively.
+fn create_trial_dir(root: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    for attempt in 0..32 {
+        let dir = root.join(format!("goat-try-{}-{attempt}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+fn run(trial: bool, safe_mode: bool) {
     let since = Instant::now();
     while !guard::alone() {
         // The other copy may be about to end. Then this one takes its place.
@@ -96,10 +133,26 @@ fn run(trial: bool) {
             _ => std::thread::sleep(Duration::from_millis(50)),
         }
     }
+    let trial_dir = if trial {
+        let dir = create_trial_dir(&std::env::temp_dir()).unwrap_or_else(|e| {
+            install::failed(&windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()));
+            std::process::exit(1);
+        });
+        util::set_data_dir(dir.clone());
+        Some(dir)
+    } else {
+        None
+    };
+    if !trial {
+        // Apply any staged unified backup before the shell loads config.toml.
+        goat_island::finish_pending_restore(&util::data_dir().join("Island"));
+    }
     let var = |k: &str| std::env::var(k).ok();
     let screens = var("GOAT_SCREEN").map_or(0, |s| s.split(',').filter_map(|n| n.trim().parse::<u32>().ok()).filter(|n| *n < 32).fold(0, |bits, n| bits | 1 << n));
-    let how = app::Run { trial, hands_off: var("GOAT_TEST").is_some(), screens };
-    if !trial {
+    let how = app::Run { trial, safe_mode, hands_off: var("GOAT_TEST").is_some(), screens };
+    if safe_mode {
+        taskbar::give_back(PATIENCE);
+    } else if !trial {
         // A copy that did not end properly may have left the taskbar hidden.
         taskbar::give_back(PATIENCE);
         guard::start();
@@ -110,7 +163,11 @@ fn run(trial: bool) {
         let _ = std::fs::write(util::data_dir().join("crash.txt"), text);
         before(p);
     }));
-    match std::panic::catch_unwind(|| app::start(how)) {
+    let result = std::panic::catch_unwind(|| app::start(how));
+    if let Some(d) = trial_dir {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    match result {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             taskbar::give_back(PATIENCE);
@@ -121,5 +178,87 @@ fn run(trial: bool) {
             taskbar::give_back(PATIENCE);
             std::process::exit(guard::PANIC as i32);
         }
+    }
+}
+
+/// Redacted diagnostic summary: never prints secrets, clipboard items, notes, or URLs.
+fn diagnostics_report(data_dir: &std::path::Path) -> String {
+    let shell_cfg = data_dir.join("config.toml").exists();
+    let island_cfg = data_dir.join("Island").join("config.toml").exists();
+    let crash_log = data_dir.join("crash.txt").exists();
+    format!(
+        "product: {} {}\narch: {}\nshell_config_exists: {}\nisland_config_exists: {}\ncrash_log_exists: {}\nupdate_check_enabled: {}\nauto_install_enabled: {}",
+        goat_core::APP,
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::ARCH,
+        shell_cfg,
+        island_cfg,
+        crash_log,
+        update::CHECK_UPDATES_ENABLED,
+        update::AUTO_INSTALL_ENABLED,
+    )
+}
+
+/// Backs up and removes `config.toml` and `Island/config.toml` only when `confirmed` (`--yes`).
+/// Never removes notes, tasks, reminders, or unrelated files.
+fn reset_settings_in(data_dir: &std::path::Path, confirmed: bool) -> Result<(), String> {
+    if !confirmed {
+        return Err("Refusing to reset settings without confirmation. Run: goat.exe --reset-settings --yes".into());
+    }
+    let backup_dir = data_dir.join(format!("before-reset-{}", util::now()));
+    std::fs::create_dir_all(&backup_dir).map_err(|e| format!("Failed to create backup dir: {e}"))?;
+    let targets = [
+        (data_dir.join("config.toml"), backup_dir.join("config.toml")),
+        (data_dir.join("Island").join("config.toml"), backup_dir.join("island-config.toml")),
+    ];
+    for (src, dst) in &targets {
+        if src.exists() {
+            std::fs::copy(src, dst).map_err(|e| format!("Failed to back up {}: {e}", src.display()))?;
+            std::fs::remove_file(src).map_err(|e| format!("Failed to reset {}: {e}", src.display()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn trial_never_reuses_existing_data() {
+        let root = create_trial_dir(&std::env::temp_dir()).unwrap();
+        let first = create_trial_dir(&root).unwrap();
+        std::fs::write(first.join("keep"), "original").unwrap();
+        let second = create_trial_dir(&root).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(first.join("keep")).unwrap(), "original");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reset_settings_requires_yes_and_preserves_user_lists() {
+        let dir = create_trial_dir(&std::env::temp_dir()).unwrap();
+        std::fs::create_dir_all(dir.join("Island")).unwrap();
+        std::fs::write(dir.join("config.toml"), "[general]\nreplace_taskbar = false\n").unwrap();
+        std::fs::write(dir.join("todos.json"), r#"[{"text":"keep me"}]"#).unwrap();
+        std::fs::write(dir.join("Island").join("config.toml"), "theme = \"black\"\n").unwrap();
+
+        assert!(reset_settings_in(&dir, false).is_err());
+        assert!(dir.join("config.toml").exists());
+
+        assert!(reset_settings_in(&dir, true).is_ok());
+        assert!(!dir.join("config.toml").exists());
+        assert!(!dir.join("Island").join("config.toml").exists());
+        assert!(dir.join("todos.json").exists(), "user tasks must not be deleted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostics_report_is_redacted_and_includes_version() {
+        let dir = std::env::temp_dir().join(format!("goat-diag-test-{}", std::process::id()));
+        let report = diagnostics_report(&dir);
+        assert!(!report.contains(&dir.to_string_lossy().to_string()));
+        assert!(report.contains(env!("CARGO_PKG_VERSION")));
+        assert!(report.contains("auto_install_enabled: false"));
     }
 }

@@ -164,6 +164,7 @@ pub struct App {
     started: std::time::Instant,
     /// The graphics device is gone, and a new start waits for one.
     gpu_lost: bool,
+    gpu_attempts: u32,
     /// The text the settings came from. None when it couldn't be read at the
     /// start: whatever is read next counts as new.
     config_text: Option<String>,
@@ -667,6 +668,7 @@ impl App {
         let mut app = App {
             started: std::time::Instant::now(),
             gpu_lost: false,
+            gpu_attempts: 0,
             cfg: ConfigHolder { current: cfg },
             config_bad: false,
             config_text,
@@ -743,10 +745,12 @@ impl App {
         app.redraw();
         app.apply_visibility();
         app.update_sources();
-        popup::osd::watch();
+        if !crate::is_trial() {
+            popup::osd::watch();
+        }
         app.tell_tabs();
         crate::shelf::drop::accept(hwnd, app.tx.clone());
-        if let Err(e) = crate::clipboard::watch::listen(hwnd) {
+        if !crate::is_trial() && let Err(e) = crate::clipboard::watch::listen(hwnd) {
             log::debug(&format!("clipboard listener failed: {e}"));
         }
         app.apply_autostart();
@@ -764,7 +768,7 @@ impl App {
 
     /// Listens for Caps Lock only while its popup can show.
     fn update_caps_lock(&mut self) {
-        let want = listens_for_caps(self.cfg.current.popups.caps_lock, self.size);
+        let want = !crate::is_trial() && listens_for_caps(self.cfg.current.popups.caps_lock, self.size);
         if want == self.caps_registered {
             return;
         }
@@ -794,11 +798,10 @@ impl App {
         if p.brightness && self.brightness.is_none() {
             self.brightness_primed = false;
             self.brightness = sources::register_brightness(hwnd);
-        } else if !p.brightness {
-            if let Some(h) = self.brightness.take() {
+        } else if !p.brightness
+            && let Some(h) = self.brightness.take() {
                 sources::unregister_brightness(h);
             }
-        }
         if p.bluetooth || p.bluetooth_gone {
             if self.bluetooth.is_none() {
                 self.bluetooth = BluetoothWatch::new(self.tx.clone())
@@ -815,7 +818,7 @@ impl App {
         } else {
             self.wifi = None;
         }
-        if p.volume {
+        if p.volume && !crate::is_trial() {
             if self.volume_keys.is_none() {
                 self.volume_keys = VolumeKeys::start().inspect_err(|e| log::debug(e)).ok();
             }
@@ -827,7 +830,7 @@ impl App {
         self.rest_later();
         update::sync(self.cfg.current.general.updates, &self.tx);
         self.update_hotkeys();
-        if !self.cfg.current.preview.enabled {
+        if crate::is_trial() || !self.cfg.current.preview.enabled {
             self.preview = None;
         } else if self.preview.is_none() {
             self.preview = Some(Preview::start(self.tx.clone(), TIMER_PREVIEW));
@@ -836,6 +839,9 @@ impl App {
 
     /// Asks Windows for the keys in the settings.
     fn update_hotkeys(&mut self) {
+        if crate::is_trial() {
+            return;
+        }
         let hwnd = self.hwnd();
         let mut refused = Vec::new();
         for job in JOBS {
@@ -2258,14 +2264,12 @@ impl App {
     /// Moves the island to the cursor's monitor when it follows the cursor.
     fn follow_cursor(&mut self) {
         let follow = self.cfg.current.general.follow == FollowMode::Follow;
-        if follow && self.monitor_count > 1 {
-            if let Some(m) = monitors::cursor_monitor() {
-                if m.id != self.monitor.id {
+        if follow && self.monitor_count > 1
+            && let Some(m) = monitors::cursor_monitor()
+                && m.id != self.monitor.id {
                     self.refresh_monitor();
                     self.on_foreground();
                 }
-            }
-        }
     }
 
     fn schedule_collapse(&mut self) {
@@ -2309,16 +2313,39 @@ impl App {
         }
     }
 
-    /// Nothing can be drawn any more: starts again as soon as that helps.
+    /// Attempts bounded in-place recovery of the graphics device with exponential backoff.
+    /// Falls back to closing safely only when all retries are exhausted.
     fn on_gpu_timer(&mut self) {
-        if !crate::render::lost::may_restart(self.started.elapsed(), crate::render::device::works()) {
-            return;
-        }
         unsafe {
             let _ = KillTimer(Some(self.hwnd()), TIMER_GPU);
         }
-        log::debug("graphics device lost; closing goat to release both surfaces");
-        self.quit();
+        match self.dev.recover() {
+            Ok(_) => {
+                self.gpu_lost = false;
+                self.gpu_attempts = 0;
+                log::debug("graphics device recovered in place");
+                self.redraw();
+                return;
+            }
+            Err(e) => {
+                log::debug(&format!("graphics device recovery attempt {} failed: {e}", self.gpu_attempts + 1));
+            }
+        }
+        self.gpu_attempts = self.gpu_attempts.saturating_add(1);
+        if let Some(delay_ms) = crate::render::lost::next_retry_ms(self.gpu_attempts) {
+            unsafe {
+                SetTimer(Some(self.hwnd()), TIMER_GPU, delay_ms, None);
+            }
+            return;
+        }
+        if crate::render::lost::may_restart(self.started.elapsed(), crate::render::device::works()) {
+            log::debug("graphics device recovery exhausted; closing goat safely");
+            self.quit();
+        } else {
+            unsafe {
+                SetTimer(Some(self.hwnd()), TIMER_GPU, GPU_CHECK_MS, None);
+            }
+        }
     }
 
     /// The setup takes over, and starts the new version.
@@ -2505,8 +2532,8 @@ impl App {
             WM_LBUTTONDOWN => {
                 let (x, y) = self.dip_from_lparam(lparam);
                 // A mouse may drag a tab; a finger swipes between them.
-                if self.size == SizeClass::Expanded && y < TAB_ROW_HEIGHT && !touch::from_finger() {
-                    if let Some(Action::SelectTab(id)) = hit_test(&self.hits, x, y).map(|h| h.action.clone()) {
+                if self.size == SizeClass::Expanded && y < TAB_ROW_HEIGHT && !touch::from_finger()
+                    && let Some(Action::SelectTab(id)) = hit_test(&self.hits, x, y).map(|h| h.action.clone()) {
                         self.tab_drag = Some((id, x, false));
                         self.press = None;
                         self.touch = None;
@@ -2515,7 +2542,6 @@ impl App {
                         }
                         return Some(LRESULT(0));
                     }
-                }
                 if let Some(h) = hit_test(&self.hits, x, y).filter(|h| h.drag).cloned() {
                     unsafe {
                         SetCapture(self.hwnd());
@@ -2558,9 +2584,11 @@ impl App {
             WM_APP_GPU_LOST => {
                 // Every failed drawing says so; the first one is enough.
                 if !std::mem::replace(&mut self.gpu_lost, true) {
-                    log::debug("the graphics device is gone");
+                    self.gpu_attempts = 0;
+                    let delay = crate::render::lost::next_retry_ms(0).unwrap_or(GPU_CHECK_MS);
+                    log::debug("the graphics device is gone; scheduling bounded recovery");
                     unsafe {
-                        SetTimer(Some(self.hwnd()), TIMER_GPU, GPU_CHECK_MS, None);
+                        SetTimer(Some(self.hwnd()), TIMER_GPU, delay, None);
                     }
                 }
                 Some(LRESULT(0))
@@ -3011,7 +3039,9 @@ impl App {
             }
             m if m == self.taskbar_created && m != 0 => {
                 self.tray.readd();
-                popup::osd::watch();
+                if !crate::is_trial() {
+                    popup::osd::watch();
+                }
                 Some(LRESULT(0))
             }
             _ => None,
@@ -3102,7 +3132,12 @@ pub fn load_config(path: &Path) -> (Config, Option<String>, Option<config::Confi
     let parsed = read.as_ref().map_err(unread).and_then(|t| config::parse(t));
     let text = read.ok();
     match parsed {
-        Ok(c) => (c, text, None),
+        Ok(c) => {
+            if c.clipboard.capture_private {
+                log::debug("clipboard.capture_private is enabled in config; private copies are disabled by default for safety");
+            }
+            (c, text, None)
+        }
         Err(e) => {
             let mut c = Config::default();
             // How long was chosen isn't known: no screen time goes until it is.

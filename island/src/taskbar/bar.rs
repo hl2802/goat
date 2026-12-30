@@ -1231,7 +1231,7 @@ fn language(p: &mut Painter, cell: RectF, theme: &Theme, l: &super::lang::LangLa
         p.text(&l.lang, RectF { y: mid - line / 2.0, h: line, ..cell }, &st);
         return;
     }
-    let sub = TextStyle { color: theme.subtext, ..st.clone() };
+    let sub = TextStyle { color: theme.subtext, ..st };
     p.text(&l.lang, RectF { y: mid - line, h: line, ..cell }, &st);
     p.text(&l.region, RectF { y: mid, h: line, ..cell }, &sub);
 }
@@ -1258,12 +1258,12 @@ fn net_speed(p: &mut Painter, cell: RectF, icon: Option<(char, Rgba)>, rates: (f
     let st = TextStyle { size, color: theme.text, align, ..TextStyle::default() };
     let (mid, line) = (rest.y + rest.h / 2.0, (SPEED_TEXT + 3.0) * zoom);
     p.text(&down, RectF { y: mid - line, h: line, ..rest }, &st);
-    p.text(&up, RectF { y: mid, h: line, ..rest }, &TextStyle { color: theme.subtext, ..st.clone() });
+    p.text(&up, RectF { y: mid, h: line, ..rest }, &TextStyle { color: theme.subtext, ..st });
 }
 
 fn clock(p: &mut Painter, cell: RectF, theme: &Theme, (time, date): &(String, String), zoom: f32) {
     let st = TextStyle { size: TEXT_SIZE * zoom, color: theme.text, align: Align::Center, ..TextStyle::default() };
-    let sub = TextStyle { color: theme.subtext, ..st.clone() };
+    let sub = TextStyle { color: theme.subtext, ..st };
     let mid = cell.y + cell.h / 2.0;
     let line = LINE_H * zoom;
     p.text(time, RectF { y: mid - line, h: line, ..cell }, &st);

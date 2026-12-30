@@ -67,7 +67,7 @@ pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
 /// grey backgrounds.
 pub fn accent_from_pixels(bgra: &[u8]) -> Option<Rgba> {
     let (mut sr, mut sg, mut sb, mut sw, mut sat_sum, mut n) = (0f32, 0f32, 0f32, 0f32, 0f32, 0f32);
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0 {
         let (b, g, r) = (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
         let (_, s, v) = rgb_to_hsv(r, g, b);
         let w = s * s * v;
@@ -245,16 +245,16 @@ const SIGN_LIGHT: u8 = 0xD0;
 /// tones, stays as it is.
 fn readable_sign(px: Vec<u8>, dark: bool) -> Vec<u8> {
     let plain = |c: u8, a: u8| (c as u32 * 255 / a as u32).min(255) as u8;
-    let lost = |p: &[u8]| {
+    let lost = |p: &[u8; 4]| {
         let [b, g, r] = [plain(p[0], p[3]), plain(p[1], p[3]), plain(p[2], p[3])];
         let (low, high) = (b.min(g).min(r), b.max(g).max(r));
         high - low <= SIGN_GREY && if dark { high <= SIGN_DARK } else { low >= SIGN_LIGHT }
     };
-    let mut seen = px.chunks_exact(4).filter(|p| p[3] >= SIGN_ALPHA).peekable();
+    let mut seen = px.as_chunks::<4>().0.iter().filter(|p| p[3] >= SIGN_ALPHA).peekable();
     if seen.peek().is_none() || !seen.all(lost) {
         return px;
     }
-    px.chunks_exact(4).flat_map(|p| [p[3].saturating_sub(p[0]), p[3].saturating_sub(p[1]), p[3].saturating_sub(p[2]), p[3]]).collect()
+    px.as_chunks::<4>().0.iter().flat_map(|p| [p[3].saturating_sub(p[0]), p[3].saturating_sub(p[1]), p[3].saturating_sub(p[2]), p[3]]).collect()
 }
 
 /// An icon's premultiplied BGRA pixels: (width, height, pixels).

@@ -214,6 +214,8 @@ impl ClipPanel {
             Captured::Files(files) => ClipItem { files, ..self.item(id, ClipKind::Files) },
             Captured::Text(t) if accept_text(&t) => ClipItem { kind: classify_text(&t), text: Some(t), ..self.item(id, ClipKind::Text) },
             Captured::Text(_) => return,
+            // Never persist private images as plaintext PNG files on disk.
+            Captured::Image(_) if private => return,
             Captured::Image(bytes) => {
                 let png = match imaging::to_png(&bytes) {
                     Ok(p) if p.len() <= MAX_IMAGE_BYTES => p,
@@ -564,7 +566,7 @@ impl Panel for ClipPanel {
     }
 
     fn on_event(&mut self, e: &AppEvent, ctx: &mut Ctx) -> bool {
-        if !matches!(e, AppEvent::ClipboardChanged) || !ctx.cfg.clipboard.enabled {
+        if crate::is_trial() || !matches!(e, AppEvent::ClipboardChanged) || !ctx.cfg.clipboard.enabled {
             return false;
         }
         if self.max_items != ctx.cfg.clipboard.max_items {

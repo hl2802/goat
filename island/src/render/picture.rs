@@ -120,13 +120,13 @@ const JPEG_QUALITY: f32 = 0.92;
 
 /// Premultiplied BGRA on white paper, as BGR.
 fn on_white(px: &[u8]) -> Vec<u8> {
-    px.chunks_exact(4).flat_map(|p| [0, 1, 2].map(|i| p[i].saturating_add(255 - p[3]))).collect()
+    px.as_chunks::<4>().0.iter().flat_map(|p| [0, 1, 2].map(|i| p[i].saturating_add(255 - p[3]))).collect()
 }
 
 /// A picture file's bytes from premultiplied BGRA pixels.
 pub fn encode(wic: &IWICImagingFactory, w: u32, h: u32, px: &[u8], to: Format) -> Result<Vec<u8>> {
     unsafe {
-        let solid = !to.see_through() || px.chunks_exact(4).all(|p| p[3] == 0xFF);
+        let solid = !to.see_through() || px.as_chunks::<4>().0.iter().all(|p| p[3] == 0xFF);
         let source: IWICBitmapSource = if solid {
             wic.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat24bppBGR, w * 3, &on_white(px))?.cast()?
         } else {

@@ -231,15 +231,15 @@ pub fn native_icon_px(dip: f32, scale: f32) -> i32 {
 /// brighter than its alpha.
 fn premultiplied(px: Vec<u8>) -> Vec<u8> {
     let brightest = |p: &[u8]| p[0].max(p[1]).max(p[2]);
-    if px.chunks_exact(4).all(|p| brightest(p) <= p[3]) {
+    if px.as_chunks::<4>().0.iter().all(|p| brightest(p) <= p[3]) {
         return px;
     }
-    if px.chunks_exact(4).all(|p| p[3] == 0) {
+    if px.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
         // No alpha kept at all: a solid picture.
-        return px.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+        return px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
     }
     let times = |c: u8, a: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
-    px.chunks_exact(4).flat_map(|p| [times(p[0], p[3]), times(p[1], p[3]), times(p[2], p[3]), p[3]]).collect()
+    px.as_chunks::<4>().0.iter().flat_map(|p| [times(p[0], p[3]), times(p[1], p[3]), times(p[2], p[3]), p[3]]).collect()
 }
 
 /// The icon as premultiplied BGRA pixels, `px` square: (width, height,
@@ -287,7 +287,7 @@ fn resized(wic: &IWICImagingFactory, (w, h, buf): (u32, u32, Vec<u8>), side: u32
 /// their alpha, 0 to 255.
 fn shape_distance(a: &[u8], b: &[u8]) -> f32 {
     let n = (a.len() / 4).max(1) as f32;
-    a.chunks_exact(4).zip(b.chunks_exact(4)).map(|(x, y)| (x[3] as i32 - y[3] as i32).unsigned_abs()).sum::<u32>() as f32 / n
+    a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).map(|(x, y)| (x[3] as i32 - y[3] as i32).unsigned_abs()).sum::<u32>() as f32 / n
 }
 
 /// Outlines this close are the same drawing at another size; apps that

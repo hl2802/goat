@@ -228,6 +228,7 @@ impl NotifPanel {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_snapshot(
         &mut self,
         items: &[NotifItem],

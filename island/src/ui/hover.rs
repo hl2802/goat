@@ -31,7 +31,7 @@ fn hoverable(r: &HitRegion, area: RectF) -> bool {
         return false;
     }
     let (w, h) = (r.rect.w, r.rect.h);
-    w >= 10.0 && h >= 10.0 && h <= 110.0 && w * h <= 0.3 * area.w * area.h
+    w >= 10.0 && (10.0..=110.0).contains(&h) && w * h <= 0.3 * area.w * area.h
 }
 
 /// The rectangle to light up, and its corners, for a pointer at (`x`, `y`):

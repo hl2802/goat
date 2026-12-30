@@ -125,12 +125,11 @@ fn find_clock(w: &mut Words) -> Option<(usize, Clock)> {
     // "at 6", unless more follows it ("at 5 Park Street").
     for i in (1..w.low.len()).rev() {
         let ends = i + 1 == w.low.len() || w.used[i + 1];
-        if ends && !w.used[i] && matches!(w.before(i), "at" | "@") {
-            if let Some(c) = clock(w.at(i), true) {
+        if ends && !w.used[i] && matches!(w.before(i), "at" | "@")
+            && let Some(c) = clock(w.at(i), true) {
                 w.take(i, 1);
                 return Some((i, c));
             }
-        }
     }
     None
 }

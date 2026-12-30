@@ -379,11 +379,10 @@ impl Panel for ToolsPanel {
                 }
             }
             ToolAction::Show => {
-                if let Work::Done(o) = &self.work {
-                    if let Some(f) = o.made.first() {
+                if let Work::Done(o) = &self.work
+                    && let Some(f) = o.made.first() {
                         show_in_folder(f);
                     }
-                }
             }
             ToolAction::GetLibre => system::open(libre::SITE),
             ToolAction::Clear => {

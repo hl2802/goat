@@ -18,6 +18,15 @@ static TARGET: AtomicIsize = AtomicIsize::new(0);
 /// A start is never followed by another within this time, so a device that
 /// keeps failing can't make the app start over and over.
 const MIN_RUN: Duration = Duration::from_secs(60);
+/// Maximum in-place recovery retries before falling back to exiting safely.
+const MAX_RETRY_ATTEMPTS: u32 = 5;
+const BASE_RETRY_MS: u32 = 500;
+
+/// Exponential backoff delay (ms) for in-place GPU device recovery.
+/// Returns `None` once `MAX_RETRY_ATTEMPTS` have been exhausted.
+pub fn next_retry_ms(attempt: u32) -> Option<u32> {
+    (attempt < MAX_RETRY_ATTEMPTS).then(|| BASE_RETRY_MS.saturating_mul(1u32 << attempt))
+}
 
 /// Tells `hwnd` from now on.
 pub fn tell(hwnd: HWND) {
@@ -62,5 +71,16 @@ mod tests {
         assert!(may_restart(Duration::from_secs(3600), true));
         assert!(!may_restart(Duration::from_secs(3600), false), "the driver isn't back yet");
         assert!(!may_restart(Duration::from_secs(5), true), "it only just started");
+    }
+
+    #[test]
+    fn retry_backoff_is_exponential_and_bounded() {
+        assert_eq!(next_retry_ms(0), Some(500));
+        assert_eq!(next_retry_ms(1), Some(1000));
+        assert_eq!(next_retry_ms(2), Some(2000));
+        assert_eq!(next_retry_ms(3), Some(4000));
+        assert_eq!(next_retry_ms(4), Some(8000));
+        assert_eq!(next_retry_ms(5), None);
+        assert_eq!(next_retry_ms(99), None);
     }
 }
