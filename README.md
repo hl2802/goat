@@ -15,6 +15,9 @@
 
 **Thanh tác vụ nổi** đặt ứng dụng, đồng hồ và thông tin hệ thống trong tầm mắt. **Dynamic Island** cho bạn chọn những thẻ và cửa sổ bật lên cần xem. Cả hai chạy từ một tệp `goat.exe`.
 
+> [!IMPORTANT]
+> Tệp EXE hiện chưa có chữ ký Authenticode được xác minh. GOAT chưa được SignPath Foundation chấp thuận. Xem [đánh giá điều kiện ký số](docs/audit/SIGNPATH_READINESS.md), [Code signing policy (dự kiến)](CODE_SIGNING.md) và [bản dự thảo quyền riêng tư](PRIVACY.md). Chữ ký số không thay thế kiểm tra bảo mật.
+
 <a id="chay"></a>
 ## Chạy lần đầu
 
