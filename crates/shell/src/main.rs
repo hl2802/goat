@@ -83,13 +83,19 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        "--guard" => guard::detach(arg(1).parse().unwrap_or(0)),
-        "--watch" => guard::watch(arg(1).parse().unwrap_or(0)),
+        "--guard" => guard::detach_arg(arg(1)),
+        "--watch" => guard::watch_arg(arg(1)),
         "--restore" => taskbar::restore(),
         "--quit" => {
             // Come back only when it is gone, so that whatever follows can start a new one.
             if let Some(pid) = win::call(win::Call::Quit) {
                 guard::ended(pid, Duration::from_secs(10));
+            }
+            let data_dir = util::data_dir();
+            let mut tracker = goat_core::store::CrashTracker::load_from(&data_dir);
+            if tracker.persistent_safe_mode || !tracker.recent_crashes.is_empty() {
+                tracker.clear_safe_mode();
+                let _ = tracker.save_to(&data_dir);
             }
         }
         "--install" => end(install::install()),
@@ -147,10 +153,13 @@ fn run(trial: bool, safe_mode: bool) {
         // Apply any staged unified backup before the shell loads config.toml.
         goat_island::finish_pending_restore(&util::data_dir().join("Island"));
     }
+    let tracker = if trial { goat_core::store::CrashTracker::default() } else { goat_core::store::CrashTracker::load_from(&util::data_dir()) };
+    let persistent_safe_mode = !trial && tracker.persistent_safe_mode;
+    let effective_safe_mode = safe_mode || persistent_safe_mode;
     let var = |k: &str| std::env::var(k).ok();
     let screens = var("GOAT_SCREEN").map_or(0, |s| s.split(',').filter_map(|n| n.trim().parse::<u32>().ok()).filter(|n| *n < 32).fold(0, |bits, n| bits | 1 << n));
-    let how = app::Run { trial, safe_mode, hands_off: var("GOAT_TEST").is_some(), screens };
-    if safe_mode {
+    let how = app::Run { trial, safe_mode: effective_safe_mode, persistent_safe_mode, hands_off: var("GOAT_TEST").is_some(), screens };
+    if effective_safe_mode {
         taskbar::give_back(PATIENCE);
     } else if !trial {
         // A copy that did not end properly may have left the taskbar hidden.
@@ -168,7 +177,16 @@ fn run(trial: bool, safe_mode: bool) {
         let _ = std::fs::remove_dir_all(d);
     }
     match result {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => {
+            if !trial {
+                let data_dir = util::data_dir();
+                let mut tracker = goat_core::store::CrashTracker::load_from(&data_dir);
+                if !tracker.persistent_safe_mode && !tracker.recent_crashes.is_empty() {
+                    tracker.clear_streak();
+                    let _ = tracker.save_to(&data_dir);
+                }
+            }
+        }
         Ok(Err(e)) => {
             taskbar::give_back(PATIENCE);
             install::failed(&e);
@@ -183,20 +201,35 @@ fn run(trial: bool, safe_mode: bool) {
 
 /// Redacted diagnostic summary: never prints secrets, clipboard items, notes, or URLs.
 fn diagnostics_report(data_dir: &std::path::Path) -> String {
-    let shell_cfg = data_dir.join("config.toml").exists();
-    let island_cfg = data_dir.join("Island").join("config.toml").exists();
-    let crash_log = data_dir.join("crash.txt").exists();
-    format!(
-        "product: {} {}\narch: {}\nshell_config_exists: {}\nisland_config_exists: {}\ncrash_log_exists: {}\nupdate_check_enabled: {}\nauto_install_enabled: {}",
-        goat_core::APP,
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::ARCH,
-        shell_cfg,
-        island_cfg,
-        crash_log,
-        update::CHECK_UPDATES_ENABLED,
-        update::AUTO_INSTALL_ENABLED,
-    )
+    let cfg = goat_core::config::Config::load(&data_dir.join("config.toml"));
+    let tracker = goat_core::store::CrashTracker::load_from(data_dir);
+    let (working_set_bytes, handle_count) = state::process_memory_and_handles();
+    let mode = state::runtime_mode(false, tracker.persistent_safe_mode, cfg.general.replace_taskbar);
+    let capabilities = goat_core::support::CapabilityMatrix::default();
+    let snap = state::DiagnosticsSnapshot {
+        version: env!("CARGO_PKG_VERSION"),
+        arch: std::env::consts::ARCH,
+        windows_build: state::windows_build_string(),
+        mode,
+        performance_profile: state::profile_name(cfg.performance.profile),
+        auto_adapt: cfg.performance.auto_adapt,
+        d3d11_generation: 0,
+        d3d11_recoveries: 0,
+        hook_healthy: !tracker.persistent_safe_mode,
+        conflict_count: tracker.recent_crashes.len(),
+        refusal_count: 0,
+        working_set_bytes,
+        handle_count,
+        shell_config_exists: data_dir.join("config.toml").exists(),
+        island_config_exists: data_dir.join("Island").join("config.toml").exists(),
+        crash_log_exists: data_dir.join("crash.txt").exists(),
+        persistent_safe_mode: tracker.persistent_safe_mode,
+        crash_streak_count: tracker.recent_crashes.len(),
+        update_check_enabled: update::CHECK_UPDATES_ENABLED,
+        auto_install_enabled: update::AUTO_INSTALL_ENABLED,
+        capabilities,
+    };
+    state::format_diagnostics_report(&snap)
 }
 
 /// Backs up and removes `config.toml` and `Island/config.toml` only when `confirmed` (`--yes`).
@@ -216,6 +249,11 @@ fn reset_settings_in(data_dir: &std::path::Path, confirmed: bool) -> Result<(), 
             std::fs::copy(src, dst).map_err(|e| format!("Failed to back up {}: {e}", src.display()))?;
             std::fs::remove_file(src).map_err(|e| format!("Failed to reset {}: {e}", src.display()))?;
         }
+    }
+    let mut tracker = goat_core::store::CrashTracker::load_from(data_dir);
+    if tracker.persistent_safe_mode || !tracker.recent_crashes.is_empty() {
+        tracker.clear_safe_mode();
+        tracker.save_to(data_dir).map_err(|e| format!("Failed to reset crash state: {e}"))?;
     }
     Ok(())
 }
@@ -243,6 +281,12 @@ mod cli_tests {
         std::fs::write(dir.join("todos.json"), r#"[{"text":"keep me"}]"#).unwrap();
         std::fs::write(dir.join("Island").join("config.toml"), "theme = \"black\"\n").unwrap();
 
+        let mut tracker = goat_core::store::CrashTracker::default();
+        tracker.record_crash(10);
+        tracker.record_crash(20);
+        tracker.record_crash(30);
+        tracker.save_to(&dir).unwrap();
+
         assert!(reset_settings_in(&dir, false).is_err());
         assert!(dir.join("config.toml").exists());
 
@@ -250,15 +294,47 @@ mod cli_tests {
         assert!(!dir.join("config.toml").exists());
         assert!(!dir.join("Island").join("config.toml").exists());
         assert!(dir.join("todos.json").exists(), "user tasks must not be deleted");
+        assert!(!goat_core::store::CrashTracker::load_from(&dir).persistent_safe_mode);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn diagnostics_report_is_redacted_and_includes_version() {
-        let dir = std::env::temp_dir().join(format!("goat-diag-test-{}", std::process::id()));
+        let dir = create_trial_dir(&std::env::temp_dir()).unwrap();
+        std::fs::create_dir_all(dir.join("Island").join("clipboard")).unwrap();
+        std::fs::write(dir.join("config.toml"), "[feeds]\ngithub = \"secret-gh-user\"\ncalendars = [\"https://secret.example/private.ics\"]\n").unwrap();
+        std::fs::write(dir.join("stash.json"), r#"{"items":[{"id":1,"at":1,"pinned":false,"kind":{"Text":"hunter2-clipboard-secret"}}],"next":1}"#).unwrap();
+        std::fs::write(dir.join("Island").join("clipboard").join("history.json"), r#"[{"id":1,"kind":"Text","text":"island-secret-pw","files":[],"image_file":null,"pinned":false,"at_ms":1,"private":true}]"#).unwrap();
+        std::fs::write(dir.join("todos.json"), r#"[{"text":"Secret Window Title"}]"#).unwrap();
+        std::fs::write(dir.join("crash.txt"), "C:\\Users\\SecretUser\\crash").unwrap();
+
         let report = diagnostics_report(&dir);
-        assert!(!report.contains(&dir.to_string_lossy().to_string()));
+        for forbidden in [
+            dir.to_string_lossy().as_ref(),
+            "secret-gh-user",
+            "https://secret.example/private.ics",
+            "hunter2-clipboard-secret",
+            "island-secret-pw",
+            "Secret Window Title",
+            "SecretUser",
+        ] {
+            assert!(!report.contains(forbidden), "redaction violation: {forbidden:?} leaked in {report}");
+        }
         assert!(report.contains(env!("CARGO_PKG_VERSION")));
+        assert!(report.contains("arch: "));
+        assert!(report.contains("windows_build: "));
+        assert!(report.contains("mode: Coexist"));
+        assert!(report.contains("performance_profile: Balanced"));
+        assert!(report.contains("d3d11_generation: "));
+        assert!(report.contains("d3d11_recoveries: "));
+        assert!(report.contains("hook_health: "));
+        assert!(report.contains("capability_summary: "));
+        assert!(report.contains("conflict_count: "));
+        assert!(report.contains("refusal_count: "));
+        assert!(report.contains("process_working_set_mb: "));
+        assert!(report.contains("process_handles: "));
         assert!(report.contains("auto_install_enabled: false"));
+        assert!(report.contains("persistent_safe_mode: false"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

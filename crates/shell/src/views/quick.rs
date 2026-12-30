@@ -3,6 +3,7 @@ use super::bar::{battery_glyph, net_glyph, percent, volume_glyph};
 use crate::state::*;
 use crate::ui::*;
 use goat_core::i18n::tr;
+use goat_core::support::{CapabilityStatus, ControlKind};
 use goat_core::{rect, Rect};
 use goat_platform::power::Mode;
 use std::rc::Rc;
@@ -102,35 +103,86 @@ fn head(ui: &mut Ui, a: &mut Rect, title: &str, switch: Option<(bool, Act)>) {
     ui.text(title, h, 15.0, 600, ui.c.text);
 }
 
-/// A wide tile: the left part switches, the arrow leads further.
+/// A wide tile: the left part switches (or opens settings fallback), the arrow leads further.
 #[allow(clippy::too_many_arguments)]
-fn wide(ui: &mut Ui, r: Rect, glyph: char, title: &str, sub: &str, on: bool, act: Act, more: Option<Act>) {
+fn wide(ui: &mut Ui, r: Rect, glyph: char, title: &str, sub: &str, on: bool, status: CapabilityStatus, act: Act, more: Option<Act>) {
     let c = ui.c;
-    ui.p.fill(r, 17.0, if on { c.accent.alpha(0.24) } else { c.card });
-    let s = ui.spot(r, &format!("{title}: {sub}"), 17.0, act);
-    s.role = Role::Toggle(on);
+    let available = status.is_available();
+    let lit = available && on;
+    let unavailable = matches!(status, CapabilityStatus::Unavailable(_));
+    let effective_act = match status {
+        CapabilityStatus::FallbackSettings(uri) => Act::OpenSettingsUri(uri.to_string()),
+        CapabilityStatus::Unavailable(_) => Act::None,
+        CapabilityStatus::Supported | CapabilityStatus::Limited(_) => act,
+    };
+    let effective_more = if available { more } else { None };
+    ui.p.fill(r, 17.0, if lit { c.accent.alpha(0.24) } else { c.card });
+    let s = ui.spot(r, &format!("{title}: {sub}"), 17.0, effective_act);
+    s.role = if available { Role::Toggle(lit) } else { Role::Button };
+    s.enabled = !unavailable;
+    if unavailable {
+        s.glow = None;
+    }
+    s.state_text = match status {
+        CapabilityStatus::Supported => None,
+        CapabilityStatus::Limited(reason) | CapabilityStatus::Unavailable(reason) => Some(reason.to_string()),
+        CapabilityStatus::FallbackSettings(uri) => Some(uri.to_string()),
+    };
+    if let Some(reason) = status.reason() {
+        s.tip = Some(reason.to_string());
+    } else if let Some(uri) = status.fallback_uri() {
+        s.tip = Some(uri.to_string());
+    }
     let mut a = r.inset(11.0, 0.0);
     let i = a.cut_left(36.0).center(36.0, 36.0);
-    ui.p.circle(i.cx(), i.cy(), 18.0, if on { c.accent } else { c.track });
-    ui.p.icon(glyph, i, 16.0, if on { c.on_accent } else { c.text });
+    let fg = if unavailable { ui.tokens.disabled } else { c.text };
+    let sub_fg = if unavailable { ui.tokens.disabled } else { c.dim };
+    ui.p.circle(i.cx(), i.cy(), 18.0, if lit { c.accent } else { c.track });
+    ui.p.icon(glyph, i, 16.0, if lit { c.on_accent } else { fg });
     a.cut_left(10.0);
-    if let Some(m) = more {
+    if let Some(m) = effective_more {
         let b = a.cut_right(22.0);
         ui.p.icon(g::RIGHT, b, 11.0, c.dim);
         ui.spot(rect(b.x - 6.0, r.y, r.right() - b.x + 6.0, r.h), &format!("{title}: {}", tr("more")), 17.0, m);
+    } else if status.fallback_uri().is_some() {
+        let b = a.cut_right(18.0);
+        ui.p.icon(g::RIGHT, b, 11.0, c.dim);
     }
-    ui.text(title, rect(a.x, a.cy() - 18.0, a.w, 18.0), 13.0, 600, c.text);
-    ui.text(sub, rect(a.x, a.cy() + 1.0, a.w, 16.0), 11.5, 400, c.dim);
+    ui.text(title, rect(a.x, a.cy() - 18.0, a.w, 18.0), 13.0, 600, fg);
+    ui.text(sub, rect(a.x, a.cy() + 1.0, a.w, 16.0), 11.5, 400, sub_fg);
 }
 
-fn small(ui: &mut Ui, r: Rect, glyph: char, label: &str, on: Option<bool>, act: Act) {
+fn small(ui: &mut Ui, r: Rect, glyph: char, label: &str, on: Option<bool>, status: CapabilityStatus, act: Act) {
     let c = ui.c;
-    let lit = on == Some(true);
+    let available = status.is_available();
+    let lit = available && on == Some(true);
+    let unavailable = matches!(status, CapabilityStatus::Unavailable(_));
+    let effective_act = match status {
+        CapabilityStatus::FallbackSettings(uri) => Act::OpenSettingsUri(uri.to_string()),
+        CapabilityStatus::Unavailable(_) => Act::None,
+        CapabilityStatus::Supported | CapabilityStatus::Limited(_) => act,
+    };
     ui.p.fill(r, 15.0, if lit { c.accent } else { c.card });
-    ui.p.icon(glyph, rect(r.x, r.y + 9.0, r.w, 24.0), 17.0, if lit { c.on_accent } else { c.text });
-    ui.center(label, rect(r.x + 3.0, r.bottom() - 25.0, r.w - 6.0, 16.0), 10.8, 400, if lit { c.on_accent } else { c.dim });
-    let s = ui.spot(r, label, 15.0, act);
-    if let Some(v) = on {
+    let fg = if lit { c.on_accent } else if unavailable { ui.tokens.disabled } else { c.text };
+    let sub_fg = if lit { c.on_accent } else if unavailable { ui.tokens.disabled } else { c.dim };
+    ui.p.icon(glyph, rect(r.x, r.y + 9.0, r.w, 24.0), 17.0, fg);
+    ui.center(label, rect(r.x + 3.0, r.bottom() - 25.0, r.w - 6.0, 16.0), 10.8, 400, sub_fg);
+    let s = ui.spot(r, label, 15.0, effective_act);
+    s.enabled = !unavailable;
+    if unavailable {
+        s.glow = None;
+    }
+    s.state_text = match status {
+        CapabilityStatus::Supported => None,
+        CapabilityStatus::Limited(reason) | CapabilityStatus::Unavailable(reason) => Some(reason.to_string()),
+        CapabilityStatus::FallbackSettings(uri) => Some(uri.to_string()),
+    };
+    if let Some(reason) = status.reason() {
+        s.tip = Some(reason.to_string());
+    } else if let Some(uri) = status.fallback_uri() {
+        s.tip = Some(uri.to_string());
+    }
+    if let Some(v) = on.filter(|_| available) {
         s.role = Role::Toggle(v);
     }
 }
@@ -146,33 +198,41 @@ pub fn mode_name(m: Mode) -> &'static str {
 fn main(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let n = &st.net;
+    let caps = &st.capabilities;
     let row = a.cut_top(62.0).columns(2, 8.0);
     let name = if n.name.is_empty() { tr("Not connected") } else { &n.name };
+    let wifi_status = caps.status(ControlKind::Wifi);
     match n.wifi {
         Some(on) if n.wireless || n.name.is_empty() => {
-            wide(ui, row[0], if on { net_glyph(st) } else { g::WIFI[0] }, "Wi-Fi", if on { name } else { tr("Off") }, on, Act::Wifi(!on), Some(Act::Open(What::Quick(Quick::Wifi))))
+            wide(ui, row[0], if on && wifi_status.is_available() { net_glyph(st) } else { g::WIFI[0] }, "Wi-Fi", if on { name } else { tr("Off") }, on, wifi_status, Act::Wifi(!on), Some(Act::Open(What::Quick(Quick::Wifi))))
         }
-        w => wide(
-            ui,
-            row[0],
-            net_glyph(st),
-            tr("Network"),
-            name,
-            n.online,
-            if w.is_some() { Act::Open(What::Quick(Quick::Wifi)) } else { Act::Url("ms-settings:network".into()) },
-            w.map(|_| Act::Open(What::Quick(Quick::Wifi))),
-        ),
+        w => {
+            let net_status = if w.is_some() || n.online { CapabilityStatus::Supported } else { wifi_status };
+            wide(
+                ui,
+                row[0],
+                net_glyph(st),
+                tr("Network"),
+                name,
+                n.online,
+                net_status,
+                if w.is_some() { Act::Open(What::Quick(Quick::Wifi)) } else { Act::OpenSettingsUri("ms-settings:network".into()) },
+                w.map(|_| Act::Open(What::Quick(Quick::Wifi))),
+            );
+        }
     }
-    let bt = n.bluetooth.unwrap_or(false);
+    let bt_status = caps.status(ControlKind::Bluetooth);
+    let bt = bt_status.is_available() && n.bluetooth.unwrap_or(false);
     let sub = match n.devices.iter().find(|d| d.connected) {
-        _ if n.bluetooth.is_none() => tr("Not available"),
+        _ if !bt_status.is_available() => bt_status.reason().map(tr).unwrap_or_else(|| tr("Not available")),
         _ if !bt => tr("Off"),
         Some(d) => &d.name,
         None => tr("On"),
     };
-    wide(ui, row[1], g::BLUETOOTH, "Bluetooth", sub, bt, Act::Bluetooth(!bt), n.bluetooth.map(|_| Act::Open(What::Quick(Quick::Bluetooth))));
+    wide(ui, row[1], g::BLUETOOTH, "Bluetooth", sub, bt, bt_status, Act::Bluetooth(!bt), n.bluetooth.map(|_| Act::Open(What::Quick(Quick::Bluetooth))));
     a.cut_top(8.0);
     let row = a.cut_top(62.0).columns(2, 8.0);
+    let sound_status = caps.status(ControlKind::Volume);
     let out = st.sound.devices.iter().find(|d| d.id == st.sound.device);
     wide(
         ui,
@@ -181,12 +241,24 @@ fn main(ui: &mut Ui, mut a: Rect) {
         tr("Sound"),
         out.map_or(tr("No output"), |d| &d.name),
         !st.sound.muted && out.is_some(),
+        sound_status,
         Act::Mute,
         Some(Act::Open(What::Quick(Quick::Sound))),
     );
-    let plan = st.mode.map(mode_name).or(st.plans.iter().find(|p| p.active).map(|p| p.name.as_str())).unwrap_or("");
+    let power_status = caps.status(ControlKind::EnergySaver);
+    let plan = st.mode.map(mode_name).or(st.plans.iter().find(|p| p.active).map(|p| p.name.as_str())).unwrap_or(tr("Windows settings"));
     let saver = st.battery.is_some_and(|b| b.saver) || st.mode == Some(Mode::Efficiency);
-    wide(ui, row[1], if saver { g::LEAF } else { g::SPEED }, tr("Power"), plan, saver, Act::Open(What::Quick(Quick::Power)), Some(Act::Open(What::Quick(Quick::Power))));
+    wide(
+        ui,
+        row[1],
+        if saver && power_status.is_available() { g::LEAF } else { g::SPEED },
+        tr("Power"),
+        plan,
+        saver,
+        power_status,
+        Act::Open(What::Quick(Quick::Power)),
+        Some(Act::Open(What::Quick(Quick::Power))),
+    );
     a.cut_top(12.0);
     if let Some(s) = brightness(st, ui.ctx) {
         ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
@@ -244,25 +316,29 @@ fn main(ui: &mut Ui, mut a: Rect) {
 
 fn shortcuts(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
+    let caps = &st.capabilities;
     let focus = st.timer.as_ref().is_some_and(|t| t.focus);
-    let tiles: [(char, &str, Option<bool>, Act); 8] = [
-        (g::BELL, tr("Quiet"), Some(st.cfg.alerts.do_not_disturb), Act::Set(Rc::new(|c| c.alerts.do_not_disturb ^= true))),
-        (g::FOCUS, tr("Focus"), Some(focus), if focus { Act::TimerStop } else { Act::Focus }),
-        (g::BRUSH, if c.dark { tr("Dark") } else { tr("Light") }, Some(c.dark), {
+    let night_status = caps.status(ControlKind::NightLight);
+    let cast_status = caps.status(ControlKind::Cast);
+    let access_status = caps.status(ControlKind::Accessibility);
+    let tiles: [(char, &str, Option<bool>, CapabilityStatus, Act); 8] = [
+        (g::BELL, tr("Quiet"), Some(st.cfg.alerts.do_not_disturb), CapabilityStatus::Supported, Act::Set(Rc::new(|c| c.alerts.do_not_disturb ^= true))),
+        (g::FOCUS, tr("Focus"), Some(focus), CapabilityStatus::Supported, if focus { Act::TimerStop } else { Act::Focus }),
+        (g::BRUSH, if c.dark { tr("Dark") } else { tr("Light") }, Some(c.dark), CapabilityStatus::Supported, {
             let dark = c.dark;
             Act::Set(Rc::new(move |c| c.look.theme = if dark { goat_core::config::Theme::Light } else { goat_core::config::Theme::Dark }))
         }),
-        (g::PICTURE, tr("Screenshot"), None, Act::Url("ms-screenclip:".into())),
-        (g::PICKER, tr("Colour picker"), None, Act::ColorPicker),
-        (g::NIGHT, tr("Night light"), None, Act::Url("ms-settings:nightlight".into())),
-        (g::CAST, tr("Cast"), None, Act::Url("ms-settings-connectabledevices:devicediscovery".into())),
-        (g::ACCESS, tr("Accessibility"), None, Act::Url("ms-settings:easeofaccess".into())),
+        (g::PICTURE, tr("Screenshot"), None, CapabilityStatus::Supported, Act::Url("ms-screenclip:".into())),
+        (g::PICKER, tr("Colour picker"), None, CapabilityStatus::Supported, Act::ColorPicker),
+        (g::NIGHT, tr("Night light"), None, night_status, Act::OpenSettingsUri(caps.fallback_uri(ControlKind::NightLight).into())),
+        (g::CAST, tr("Cast"), None, cast_status, Act::OpenSettingsUri(caps.fallback_uri(ControlKind::Cast).into())),
+        (g::ACCESS, tr("Accessibility"), None, access_status, Act::OpenSettingsUri(caps.fallback_uri(ControlKind::Accessibility).into())),
     ];
     let mut it = tiles.into_iter();
     for _ in 0..2 {
         for r in a.cut_top(66.0).columns(4, 8.0) {
-            if let Some((gl, l, on, act)) = it.next() {
-                small(ui, r, gl, l, on, act);
+            if let Some((gl, l, on, status, act)) = it.next() {
+                small(ui, r, gl, l, on, status, act);
             }
         }
         a.cut_top(8.0);
@@ -283,13 +359,13 @@ fn wifi(ui: &mut Ui, mut a: Rect) {
             ui.button(refresh, Some(g::REFRESH), tr("Refresh"), Kind::Normal, Act::RefreshWifi);
         }
     }
-    ui.button(foot, None, tr("Network settings"), Kind::Normal, Act::Url("ms-settings:network-wifi".into()));
+    ui.button(foot, None, tr("Network settings"), Kind::Normal, Act::OpenSettingsUri(st.capabilities.fallback_uri(ControlKind::Wifi).into()));
     a.cut_bottom(10.0);
     if !on {
         ui.empty(a, g::WIFI[0], tr("Wi-Fi is off"), "");
     } else if st.net.blocked {
         ui.empty(rect(a.x, a.y, a.w, a.h - 40.0), g::PLACE, tr("Windows hides the network list"), tr("Allow location access for desktop apps"));
-        ui.button(rect(a.cx() - 90.0, a.bottom() - 110.0, 180.0, 34.0), None, tr("Open settings"), Kind::Normal, Act::Url("ms-settings:privacy-location".into()));
+        ui.button(rect(a.cx() - 90.0, a.bottom() - 110.0, 180.0, 34.0), None, tr("Open settings"), Kind::Normal, Act::OpenSettingsUri(st.capabilities.location_uri().into()));
     } else if st.net.networks.is_empty() {
         ui.empty(a, g::WIFI[4], tr("Looking for networks…"), "");
     } else {
@@ -303,7 +379,7 @@ fn bluetooth(ui: &mut Ui, mut a: Rect) {
     let on = st.net.bluetooth.unwrap_or(false);
     head(ui, &mut a, "Bluetooth", st.net.bluetooth.map(|on| (on, Act::Bluetooth(!on))));
     let foot = a.cut_bottom(36.0);
-    ui.button(foot, Some(g::ADD), tr("Devices"), Kind::Normal, Act::Url("ms-settings:bluetooth".into()));
+    ui.button(foot, Some(g::ADD), tr("Devices"), Kind::Normal, Act::OpenSettingsUri(st.capabilities.fallback_uri(ControlKind::Bluetooth).into()));
     a.cut_bottom(10.0);
     if !on {
         ui.empty(a, g::BLUETOOTH, tr("Bluetooth is off"), "");
@@ -348,7 +424,7 @@ fn power(ui: &mut Ui, mut a: Rect) {
         choice(ui, r, &p.name, p.active, Act::Plan(p.id));
     }
     a.cut_top(8.0);
-    ui.button(a.cut_top(36.0), None, tr("Power settings"), Kind::Normal, Act::Url("ms-settings:powersleep".into()));
+    ui.button(a.cut_top(36.0), None, tr("Power settings"), Kind::Normal, Act::OpenSettingsUri("ms-settings:powersleep".into()));
 }
 
 fn choice(ui: &mut Ui, r: Rect, label: &str, on: bool, act: Act) {
@@ -489,5 +565,49 @@ mod tests {
         st.sound.sessions = vec![goat_platform::audio::Session { exe: String::new(), volume: 0.5, muted: false, playing: true }; 10];
         assert_eq!(size(&st, ctx, Quick::Main), closed);
         assert_eq!(session_height(&st), 560.0);
+    }
+
+    #[test]
+    fn capability_matrix_prevents_on_state_and_routes_ms_settings_fallbacks() {
+        use windows::Win32::System::WinRT::*;
+        let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+        let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
+
+        let look = goat_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        // Simulate all hardware absent / fallback / unavailable.
+        st.net.wifi = None;
+        st.net.bluetooth = None;
+        st.sound.devices.clear();
+        st.mode = None;
+        st.plans.clear();
+        st.battery = None;
+        st.refresh_capabilities();
+
+        let gfx = goat_compose::Gfx::new().unwrap();
+        let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+        let mut out = Out::default();
+        gfx.offscreen(400, 500, 1.0, |p| {
+            let mut ui = Ui::with_tokens(p, &st, ctx, st.design_tokens(1.0));
+            draw(&mut ui, Quick::Main);
+            out = ui.out;
+        })
+        .unwrap();
+
+        let bt_spot = out.spots.iter().find(|s| s.label.starts_with("Bluetooth")).expect("Bluetooth spot");
+        assert!(!bt_spot.enabled, "unavailable Bluetooth must be disabled");
+        assert_ne!(bt_spot.role, Role::Toggle(true), "unavailable Bluetooth must never report On");
+        assert!(matches!(bt_spot.act, Act::None));
+
+        let power_spot = out.spots.iter().find(|s| s.label.starts_with("Power")).expect("Power spot");
+        assert!(matches!(&power_spot.act, Act::OpenSettingsUri(u) if u == "ms-settings:batterysaver"));
+        assert_ne!(power_spot.role, Role::Toggle(true));
+
+        let night_spot = out.spots.iter().find(|s| s.label == "Night light").expect("Night light spot");
+        assert!(matches!(&night_spot.act, Act::OpenSettingsUri(u) if u == "ms-settings:nightlight"));
+        assert_ne!(night_spot.role, Role::Toggle(true));
+
+        let cast_spot = out.spots.iter().find(|s| s.label == "Cast").expect("Cast spot");
+        assert!(matches!(&cast_spot.act, Act::OpenSettingsUri(u) if u == "ms-settings-connectabledevices:devicediscovery"));
     }
 }

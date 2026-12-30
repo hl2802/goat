@@ -1,7 +1,7 @@
 //! The program: one thread that waits, hears what happened, changes the state and repaints
 //! what the change touched. Between events it sleeps.
 use crate::icons::FACE;
-use crate::jobs::{self, Link, Loader, Msg, StatsAsk};
+use crate::jobs::{self, HubPort, Link, Loader, Msg, StatsAsk};
 use crate::overlay::{in_the_middle, Overlay, Panel, Scene, Shown, Side, Slot};
 use crate::state::*;
 use crate::surface::{Place, Poke, LEAP};
@@ -11,8 +11,9 @@ use crate::win::{self, Call, Ev};
 use goat_compose::{Bitmap, Gfx};
 use goat_core::agents::{Agent, Phase};
 use goat_core::color::{Color, Palette};
-use goat_core::config::{Agents, Config, DiskShows, Edge, Glass, Hide, Island, MotionSpeed, MotionStyle, Seat, Theme};
+use goat_core::config::{Agents, Config, DiskShows, Edge, Glass, Hide, Island, MotionSpeed, MotionStyle, PerformanceProfile, Seat, Theme};
 use goat_core::edit::TextBox;
+use goat_core::hubs::{AudioSnapshot, HubGuard, MediaSnapshot as HubMediaSnapshot, MetricsSnapshot, NotifySnapshot, PowerNetSnapshot, ServiceHubs};
 use goat_core::i18n::tr;
 use goat_core::release::{Memory, News, Version};
 use goat_core::stash::StashKind;
@@ -83,6 +84,7 @@ pub enum Tick {
     TrayClick,
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
+    GpuRecover,
 }
 
 struct TrayMenu {
@@ -121,23 +123,47 @@ struct Passing {
 }
 
 pub struct Services {
-    pub audio: Sender<audio::Cmd>,
-    pub media: Sender<media::Cmd>,
-    pub net: Sender<net::Cmd>,
-    /// While something needs them.
-    pub notes: Option<Sender<notify::Cmd>>,
+    pub audio: HubPort<audio::AudioHubHandle>,
+    pub media: HubPort<media::MediaHubHandle>,
+    pub net: HubPort<net::NetHubHandle>,
+    pub notes: HubPort<notify::NotifyHubHandle>,
     pub light: Sender<power::Cmd>,
     pub power: Sender<power::Pick>,
-    pub stats: Sender<StatsAsk>,
+    pub stats: HubPort<os::stats::StatsHubHandle>,
     pub clips: Sender<()>,
     pub loader: Loader,
 }
 impl Services {
     pub fn notes(&self, c: notify::Cmd) {
-        if let Some(to) = &self.notes {
-            let _ = to.send(c);
+        let _ = self.notes.send(c);
+    }
+
+    fn shutdown(&self, mut remaining: impl FnMut() -> Duration) {
+        if let Some(h) = self.audio.take() {
+            let _ = h.shutdown(remaining());
+        }
+        if let Some(h) = self.media.take() {
+            let _ = h.shutdown(remaining());
+        }
+        if let Some(h) = self.net.take() {
+            let _ = h.shutdown(remaining());
+        }
+        if let Some(h) = self.notes.take() {
+            let _ = h.shutdown(remaining());
+        }
+        if let Some(h) = self.stats.take() {
+            let _ = h.shutdown(remaining());
         }
     }
+}
+
+#[derive(Default)]
+struct HubGuards {
+    media: Option<HubGuard<HubMediaSnapshot>>,
+    audio: Option<HubGuard<AudioSnapshot>>,
+    notify: Option<HubGuard<NotifySnapshot>>,
+    metrics: Option<HubGuard<MetricsSnapshot>>,
+    power_net: Option<HubGuard<PowerNetSnapshot>>,
 }
 
 /// How it was started.
@@ -147,6 +173,8 @@ pub struct Run {
     pub trial: bool,
     /// Real data folder for settings/backup recovery, but no takeover, hotkeys, or clipboard capture.
     pub safe_mode: bool,
+    /// True when repeated crashes automatically engaged persistent safe mode.
+    pub persistent_safe_mode: bool,
     /// Never take the keyboard; for automatic checks.
     pub hands_off: bool,
     /// Only on these screens: the first is bit 0. None of them means whatever the settings say.
@@ -162,6 +190,7 @@ impl Run {
 
 pub struct App {
     pub island: Option<goat_island::Island>,
+    island_hwnd: std::sync::Arc<std::sync::atomic::AtomicIsize>,
     pub gfx: Rc<Gfx>,
     pub st: State,
     pub motion: Motion,
@@ -169,6 +198,9 @@ pub struct App {
     pub link: Link,
     rx: Receiver<Msg>,
     host: isize,
+    hubs: std::sync::Arc<ServiceHubs>,
+    hub_guards: HubGuards,
+    levels_handle: Option<audio::AudioLevelsHandle>,
     pub to: Services,
     pub screens: Vec<Overlay>,
     pub shown: Shown,
@@ -243,7 +275,42 @@ pub struct App {
     memory: Memory,
     /// The pins the order of the apps was made for.
     pins_were: Vec<String>,
+    pub clip_capture_rev: Option<u64>,
+    last_clip_sync_rev: u64,
+    last_effective_profile: PerformanceProfile,
+    gpu_recovery: goat_island::GpuRecoveryState,
     quit: bool,
+}
+
+struct ShellClipboardSync(std::sync::Arc<goat_core::stash::ClipboardSync>);
+
+impl goat_island::ClipboardPolicySync for ShellClipboardSync {
+    fn state(&self) -> goat_island::ClipboardPolicyState {
+        let s = self.0.state();
+        goat_island::ClipboardPolicyState {
+            enabled: s.enabled,
+            paused: s.paused,
+            capture_private: s.capture_private,
+            revision: s.revision,
+            skip_apps: s.skip_apps,
+        }
+    }
+
+    fn set_enabled(&self, enabled: bool) -> u64 {
+        self.0.set_enabled(enabled)
+    }
+
+    fn set_paused(&self, paused: bool) -> u64 {
+        self.0.set_paused(paused)
+    }
+
+    fn set_capture_private(&self, capture_private: bool) -> u64 {
+        self.0.set_capture_private(capture_private)
+    }
+
+    fn add_skip_app(&self, app: &str) -> u64 {
+        self.0.add_skip_app(app)
+    }
 }
 
 pub fn file(name: &str) -> PathBuf {
@@ -273,19 +340,55 @@ impl App {
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
+        st.safe_mode = run.safe_mode;
+        st.persistent_safe_mode = run.persistent_safe_mode;
+        st.high_contrast = is_high_contrast();
+        st.diag_mode = runtime_mode(run.trial, run.safe_mode, st.cfg.general.replace_taskbar);
+        st.diag_gpu_generation = gfx.generation();
+        st.diag_hook_healthy = !run.restricted();
+        st.refresh_capabilities();
+        let last_effective_profile = st.effective_performance_profile();
+        let clip_sync = crate::clips::clipboard_sync().clone();
+        clip_sync.seed_from_shell(st.cfg.feeds.clipboard, run.restricted());
+        st.clip_paused = clip_sync.is_paused();
+        let last_clip_sync_rev = clip_sync.revision();
+        let island_hwnd = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
+        {
+            let wake_island = island_hwnd.clone();
+            clip_sync.on_change(std::sync::Arc::new(move |_| unsafe {
+                let _ = PostMessageW(Some(util::hwnd(host)), WM_NULL, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+                let ih = wake_island.load(Relaxed);
+                if ih != 0 {
+                    let _ = PostMessageW(Some(util::hwnd(ih)), goat_island::WM_APP_CLIP_SYNC, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+                }
+            }));
+        }
+        let initial_gen = gfx.generation();
+        let hubs = ServiceHubs::shared();
         let to = Services {
-            audio: audio::start(link.post(Msg::Sound)),
-            media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
-            net: net::start(link.post(Msg::Net)),
-            notes: st.cfg.reads_notifications().then(|| notify::start(link.post(Msg::Notes))),
+            audio: jobs::audio_hub(&hubs, &link),
+            media: jobs::media_hub(&hubs, &link),
+            net: jobs::net_hub(&hubs, &link),
+            notes: jobs::notify_hub(&hubs, &link),
             light: power::brightness(link.post(Msg::Screens)),
             power: power::schemes(link.post(Msg::Schemes)),
-            stats: jobs::stats(&link),
-            clips: jobs::clips(&link),
+            stats: jobs::stats_hub(&hubs, &link),
+            clips: jobs::clips_gated(
+                &link,
+                {
+                    let s = clip_sync.clone();
+                    move || s.can_capture()
+                },
+                {
+                    let s = clip_sync.clone();
+                    move || s.revision()
+                },
+            ),
             loader: Loader::new(&link),
         };
         let mut a = App {
             island: None,
+            island_hwnd,
             gfx,
             st,
             motion: Motion::default(),
@@ -293,6 +396,9 @@ impl App {
             link,
             rx,
             host,
+            hubs,
+            hub_guards: HubGuards::default(),
+            levels_handle: None,
             to,
             screens: vec![],
             shown: Shown::default(),
@@ -341,6 +447,10 @@ impl App {
             apps_again: vec![],
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
+            clip_capture_rev: None,
+            last_clip_sync_rev,
+            last_effective_profile,
+            gpu_recovery: goat_island::GpuRecoveryState::new(initial_gen),
             quit: false,
         };
         a.tidy();
@@ -351,6 +461,7 @@ impl App {
         a.look();
         a.windows();
         a.build()?;
+        a.sync_hub_guards(false);
         // take_over reserves space after asking Explorer to hide its bar. Reserving it
         // in build would queue a strip helper per screen ahead of that request.
         a.take_over();
@@ -366,7 +477,15 @@ impl App {
             a.at(t, now);
         }
         a.arrived();
-        if !a.st.cfg.general.welcomed && !run.hands_off {
+        if run.persistent_safe_mode {
+            a.say(
+                tr("Safe mode"),
+                tr("Repeated crashes were detected. Taskbar takeover, global hotkeys, and clipboard capture are paused."),
+            );
+            if !run.hands_off {
+                a.open(What::Settings(Page::About), None, None);
+            }
+        } else if !a.st.cfg.general.welcomed && !run.hands_off {
             a.open(What::Welcome(0), None, None);
         }
         Ok(a)
@@ -399,6 +518,7 @@ impl App {
     pub fn main_loop(&mut self) {
         while !self.quit {
             let next = self.settle();
+            let mut gpu_lost_notified = false;
             // The compositor sends what was changed from inside `GetMessageW`. Waiting in any
             // other way, however similar, leaves its changes lying around until something else happens.
             unsafe {
@@ -410,6 +530,9 @@ impl App {
                     if !GetMessageW(&mut m, None, 0, 0).as_bool() {
                         self.quit = true;
                     }
+                    if m.hwnd == util::hwnd(self.host) && m.message == goat_island::WM_APP_SHELL_GPU_LOST {
+                        gpu_lost_notified = true;
+                    }
                     // Without this the key that wakes us up types nothing.
                     let _ = TranslateMessage(&m);
                     DispatchMessageW(&m);
@@ -418,9 +541,18 @@ impl App {
                     if m.message == WM_QUIT {
                         self.quit = true;
                     }
+                    if m.hwnd == util::hwnd(self.host) && m.message == goat_island::WM_APP_SHELL_GPU_LOST {
+                        gpu_lost_notified = true;
+                    }
                     let _ = TranslateMessage(&m);
                     DispatchMessageW(&m);
                 }
+            }
+            if gpu_lost_notified {
+                self.handle_gpu_lost();
+            }
+            if crate::clips::clipboard_sync().revision() != self.last_clip_sync_rev {
+                self.on_clipboard_sync();
             }
             while let Some(e) = win::next() {
                 self.event(e);
@@ -428,6 +560,9 @@ impl App {
             self.link.awake();
             while let Ok(m) = self.rx.try_recv() {
                 self.message(m);
+            }
+            if crate::clips::clipboard_sync().revision() != self.last_clip_sync_rev {
+                self.on_clipboard_sync();
             }
             let now = Instant::now();
             let due: Vec<Tick> = self.timers.iter().filter(|t| t.1 <= now).map(|t| t.0).collect();
@@ -462,14 +597,8 @@ impl App {
             failed |= s.refresh(&self.st, self.motion, &self.shown, dirty).is_err();
         }
         // The graphics device can be taken away at any time: a driver update, a crash, sleep.
-        if failed && self.gfx.recover() {
-            for s in &mut self.screens {
-                s.recover_thumbs();
-            }
-            self.restyle();
-            for s in &mut self.screens {
-                let _ = s.refresh(&self.st, self.motion, &self.shown, topic::ALL);
-            }
+        if failed {
+            self.handle_gpu_lost();
         }
         let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.take_off();
@@ -496,15 +625,84 @@ impl App {
         crate::uia::publish(self);
     }
 
-    /// Start and stop whatever costs something, depending on what is on show.
-    fn demand(&mut self) {
+    fn wants_stats(&self) -> bool {
         let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here);
         let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
             Some(What::Widget(i)) => Some(*i),
             _ => None,
         };
         let measured = |i: &Island| matches!(i, Island::Memory | Island::Cpu | Island::Disk | Island::Network);
-        let stats = widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured);
+        widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured)
+    }
+
+    fn sync_hub_guards(&mut self, stats: bool) {
+        let ui_active = self.visible && !self.game;
+        let panel_open = self.shown.panel.is_some();
+
+        let want_media = ui_active || panel_open;
+        if want_media && self.hub_guards.media.is_none() {
+            self.hub_guards.media = Some(self.hubs.media.subscribe());
+        } else if !want_media {
+            self.hub_guards.media = None;
+        }
+
+        let want_audio = ui_active || self.listening.is_some() || matches!(self.panel(), Some(What::Quick(_)));
+        if want_audio && self.hub_guards.audio.is_none() {
+            self.hub_guards.audio = Some(self.hubs.audio.subscribe());
+        } else if !want_audio {
+            self.hub_guards.audio = None;
+        }
+
+        let want_notify = self.st.cfg.reads_notifications() && (ui_active || panel_open);
+        if want_notify && self.hub_guards.notify.is_none() {
+            self.hub_guards.notify = Some(self.hubs.notify.subscribe());
+            if let Some(snap) = self.hubs.notify.snapshot() {
+                if snap.access_granted == Some(false) {
+                    self.st.notes_denied = true;
+                } else if self.st.notes.is_empty() && !snap.items.is_empty() {
+                    self.st.notes = snap
+                        .items
+                        .iter()
+                        .map(|n| notify::Note {
+                            id: n.id,
+                            app: n.app.clone(),
+                            aumid: n.aumid.clone(),
+                            title: n.title.clone(),
+                            body: n.body.clone(),
+                            at: n.at_unix_ms / 1000,
+                            face: None,
+                            link: None,
+                        })
+                        .collect();
+                }
+            }
+            self.to.notes(notify::Cmd::Look);
+        } else if !want_notify {
+            self.hub_guards.notify = None;
+        }
+
+        let want_net = ui_active || matches!(self.panel(), Some(What::Quick(_) | What::Widget(Island::Network)));
+        if want_net && self.hub_guards.power_net.is_none() {
+            self.hub_guards.power_net = Some(self.hubs.power_net.subscribe());
+        } else if !want_net {
+            self.hub_guards.power_net = None;
+        }
+
+        if stats && self.hub_guards.metrics.is_none() {
+            self.hub_guards.metrics = Some(self.hubs.metrics.subscribe());
+        } else if !stats {
+            self.hub_guards.metrics = None;
+        }
+    }
+
+    /// Start and stop whatever costs something, depending on what is on show.
+    fn demand(&mut self) {
+        let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
+            Some(What::Widget(i)) => Some(*i),
+            _ => None,
+        };
+        let stats = self.wants_stats();
+        let budget = self.st.adaptive_budget();
         if stats && !self.waiting(Tick::Stats) {
             // Real numbers as soon as possible: the processor's load needs two looks.
             self.after(
@@ -512,9 +710,9 @@ impl App {
                 if self.st.cpu.len() < 2 {
                     250
                 } else if widget.is_some() {
-                    1000
+                    budget.stats_widget_interval_ms
                 } else {
-                    2000
+                    budget.stats_interval_ms
                 },
             );
         } else if !stats {
@@ -541,10 +739,11 @@ impl App {
         let player = self.st.track.as_ref().filter(|_| dance).map(|t| t.app.clone());
         if player != self.listening {
             self.listening = player.clone();
+            self.levels_handle.take();
             if let Some(app) = player {
-                audio::listen(app, self.link.post(Msg::Levels));
+                self.sync_hub_guards(stats);
+                self.levels_handle = Some(jobs::listen_hub(&self.hubs, &self.link, app));
             } else {
-                audio::stop_listening();
                 self.st.levels = [0.0; os::audio::BANDS];
                 let time = if self.motion.reduced { Duration::from_millis(1) } else { Duration::from_millis(250) };
                 for s in &self.screens {
@@ -552,6 +751,7 @@ impl App {
                 }
             }
         }
+        self.sync_hub_guards(stats);
     }
 
     fn tick(&mut self, t: Tick) {
@@ -684,10 +884,16 @@ impl App {
                 }
             }
             Tick::Limits => {
-                jobs::limits(&self.link, &self.st.cfg.ai);
-                self.after(Tick::Limits, if self.st.cfg.bar.order.contains(&Island::Ai) { 60_000 } else { 600_000 });
+                if self.st.cfg.ai.t3 || self.st.cfg.ai.claude || self.st.cfg.ai.codex || !self.st.cfg.ai.sources.is_empty() {
+                    jobs::limits(&self.link, &self.st.cfg.ai);
+                    self.after(Tick::Limits, if self.st.cfg.bar.order.contains(&Island::Ai) { 60_000 } else { 600_000 });
+                } else if !self.st.accounts.is_empty() || self.st.found != Default::default() {
+                    self.st.accounts.clear();
+                    self.st.found = Default::default();
+                    self.dirty |= topic::LIMITS;
+                }
             }
-            Tick::Agents if self.st.cfg.alerts.agents != Agents::Off => {
+            Tick::Agents if self.st.cfg.ai.t3 && self.st.cfg.alerts.agents != Agents::Off => {
                 let now = goat_platform::agents::root().and_then(|r| goat_platform::agents::stamp(&r));
                 if now != self.agents_at {
                     self.agents_at = now;
@@ -711,7 +917,12 @@ impl App {
             Tick::Restyle => self.restyle(),
             Tick::Display => self.rebuild(),
             Tick::Trim => {
-                if self.shown.panel.is_none() {
+                let budget = self.st.adaptive_budget();
+                if self.shown.panel.is_none() || (budget.aggressive_trim && !self.visible) {
+                    let cap = budget.thumbnail_cache_cap;
+                    if self.st.icons.borrow().len() > cap {
+                        self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
+                    }
                     self.thin_out();
                     self.gfx.trim();
                     util::give_back();
@@ -725,6 +936,7 @@ impl App {
                 }
             }
             Tick::TrayMenu => self.tray_foreground(true),
+            Tick::GpuRecover => self.attempt_gpu_recovery(),
         }
     }
 
@@ -763,7 +975,10 @@ impl App {
             Ev::Shell(code, h) => self.shell(code, h),
             Ev::Clipboard => {
                 if !self.run.restricted() && self.st.cfg.feeds.clipboard {
-                    let _ = self.to.clips.send(());
+                    if let Some(rev) = crate::clips::clipboard_sync().begin_capture() {
+                        self.clip_capture_rev = Some(rev);
+                        let _ = self.to.clips.send(());
+                    }
                 }
             }
             Ev::Settings(what) => {
@@ -772,8 +987,10 @@ impl App {
                     self.wallpaper();
                 }
                 let look = util::system_look();
-                if look != self.st.look {
+                let hc = is_high_contrast();
+                if look != self.st.look || hc != self.st.high_contrast {
                     self.st.look = look;
+                    self.st.high_contrast = hc;
                     self.look();
                     self.restyle();
                     self.wallpaper();
@@ -795,6 +1012,10 @@ impl App {
                 self.screen_time();
                 self.visible = on;
                 self.dirty |= topic::CLOCK;
+                self.sync_hub_guards(self.wants_stats());
+                if !on && self.st.adaptive_budget().aggressive_trim {
+                    self.later(Tick::Trim, 500);
+                }
             }
             Ev::Power => {
                 if self.power() {
@@ -962,6 +1183,7 @@ impl App {
                 if !mine && st.sound != s {
                     let turned = st.sound.device == s.device && (st.sound.volume, st.sound.muted) != (s.volume, s.muted);
                     st.sound = s;
+                    st.refresh_capabilities();
                     self.dirty |= topic::SOUND;
                     if turned && self.bubble.1.volume(Instant::now()) {
                         self.instead_of_bubble();
@@ -971,23 +1193,27 @@ impl App {
             Msg::Net(n) => {
                 if st.net != n {
                     st.net = n;
+                    st.refresh_capabilities();
                     self.dirty |= topic::NET;
                 }
             }
             Msg::Screens(v) => {
                 if !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
                     st.screens = v;
+                    st.refresh_capabilities();
                     self.dirty |= topic::SOUND;
                 }
             }
             Msg::Schemes((mode, plans)) => {
                 if (st.mode, &st.plans) != (mode, &plans) {
                     (st.mode, st.plans) = (mode, plans);
+                    st.refresh_capabilities();
                     self.dirty |= topic::POWER;
                 }
             }
             Msg::InUse(v) => {
                 st.in_use = v;
+                st.refresh_capabilities();
                 self.dirty |= topic::PRIVACY;
             }
             Msg::Notes(e) => self.notes(e),
@@ -1027,12 +1253,13 @@ impl App {
                 }
                 self.dirty |= topic::STATS;
             }
-            Msg::Copied(c) => self.copied(c),
+            Msg::Copied(c) => self.copied_with_revision(c, self.clip_capture_rev),
             Msg::Dragged => self.drag_on(),
             Msg::Taken(yes) => self.taken(yes),
             Msg::Icon(k, p) => {
                 // Whatever is still in use will be asked for again.
-                if st.icons.borrow().len() > 500 {
+                let cap = st.adaptive_budget().thumbnail_cache_cap;
+                if st.icons.borrow().len() > cap {
                     st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
                 }
                 st.icons.borrow_mut().insert(k, p.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
@@ -1199,6 +1426,9 @@ impl App {
             c => Color::parse(c),
         };
         let accent = accent.unwrap_or(self.st.accent);
+        let budget = self.st.adaptive_budget();
+        self.last_effective_profile = budget.profile;
+        self.st.high_contrast = is_high_contrast();
         self.motion = Motion {
             style: if cfg.look.style == MotionStyle::Calm { Style::Calm } else { Style::Springy },
             speed: match cfg.look.speed {
@@ -1206,13 +1436,29 @@ impl App {
                 MotionSpeed::Normal => Speed::Normal,
                 MotionSpeed::Snappy => Speed::Snappy,
             },
-            reduced: !sys.animations,
+            reduced: !sys.animations || budget.reduced_motion,
         };
         self.st.pal = Palette::new(dark, accent, cfg.look.tint);
+        if self.st.high_contrast {
+            self.st.pal = self.st.design_tokens(1.0).palette;
+        }
     }
     /// Without transparency in Windows there is nothing to blur.
     fn solid(&self) -> bool {
-        !self.st.look.transparency || self.st.cfg.look.glass == Glass::Solid
+        !self.st.look.transparency || self.st.cfg.look.glass == Glass::Solid || self.st.high_contrast || self.st.adaptive_budget().blur_fallback
+    }
+    pub fn sync_adaptive_performance(&mut self) {
+        let effective = self.st.effective_performance_profile();
+        if effective != self.last_effective_profile {
+            let budget = self.st.adaptive_budget();
+            self.look();
+            self.wallpaper();
+            self.after(Tick::Restyle, 25);
+            if budget.aggressive_trim {
+                self.later(Tick::Trim, budget.trim_delay_ms);
+            }
+            self.dirty = topic::ALL;
+        }
     }
     fn wallpaper_glass(&self) -> bool {
         self.st.cfg.look.glass == Glass::Wallpaper || (self.st.cfg.look.glass == Glass::Live && !util::win11())
@@ -1268,6 +1514,7 @@ impl App {
         };
         if same {
             if self.gfx.recover() {
+                self.sync_recovered_device();
                 for s in &mut self.screens {
                     s.recover_thumbs();
                 }
@@ -1287,7 +1534,9 @@ impl App {
     pub fn start_over(&mut self) {
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
         self.grab = crate::input::Grab::None;
-        self.gfx.recover();
+        if self.gfx.recover() {
+            self.sync_recovered_device();
+        }
         if self.build().is_ok() {
             if self.failed >= GIVE_BACK {
                 self.take_over();
@@ -1441,7 +1690,22 @@ impl App {
             self.dirty |= topic::APPS;
         }
         st.attention.retain(|h| owner.contains_key(h));
+        let now = Instant::now();
+        reconcile_pending_close(&mut st.pending_close, now, |h| wins::is_window_alive(h) && owner.contains_key(&h));
+        let had_pending = !st.pending_close.is_empty();
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
+        if self.panel() == Some(&What::Switcher) {
+            let before_len = self.st.switch.len();
+            self.switch_all.retain(|h| self.st.owner.contains_key(h));
+            self.st.switch.retain(|h| self.st.owner.contains_key(h));
+            self.st.selected = self.st.selected.min(self.st.switch.len().saturating_sub(1));
+            if self.st.switch.len() != before_len {
+                self.dirty |= topic::VIEW;
+            }
+        }
+        if had_pending {
+            self.after(Tick::Windows, 250);
+        }
         self.activated();
         // The last window of the app that is being looked at is gone, so there is nothing to look at.
         if matches!(self.panel(), Some(What::Windows(id)) if !self.st.owner.values().any(|o| o == id)) {
@@ -1481,6 +1745,7 @@ impl App {
         let game = step_aside_game(self.st.cfg.games.step_aside, self.game, !covered.is_empty(), front_is_game, front_is_shell_overlay);
         if game != self.game {
             self.game = game;
+            self.st.game_active = game;
             if game {
                 self.close(false);
                 self.take_keys();
@@ -1490,7 +1755,9 @@ impl App {
             for s in &self.screens {
                 s.vanish(game);
             }
+            self.sync_adaptive_performance();
             self.dirty |= topic::CLOCK;
+            self.sync_hub_guards(self.wants_stats());
         }
         if let Some(m) = self.revealed {
             // Shown by the pointer at the edge; hidden again once the pointer is elsewhere.
@@ -1586,6 +1853,8 @@ impl App {
         let b = power::battery();
         if b != before {
             self.st.battery = b;
+            self.st.refresh_capabilities();
+            self.sync_adaptive_performance();
             self.dirty |= topic::POWER;
         }
         power_source_changed(before, b)
@@ -1599,7 +1868,7 @@ impl App {
         let now = util::now();
         let secs = now - self.used.1;
         self.used.1 = now;
-        if self.visible && (1..=300).contains(&secs) && util::idle_seconds() < 180 && !self.used.0.is_empty() {
+        if self.st.cfg.feeds.screen_time && self.visible && (1..=300).contains(&secs) && util::idle_seconds() < 180 && !self.used.0.is_empty() {
             let id = self.used.0.clone();
             self.st.screen.add(self.st.today(), &id, secs);
             self.unsaved.screen = true;
@@ -1745,13 +2014,21 @@ impl App {
                 self.st.top.clear();
                 self.later(Tick::Stats, 0);
             }
-            What::Settings(_) => {
+            What::Settings(page) => {
                 let c = &self.st.cfg;
                 for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
                     self.st.drafts.insert(f, TextBox::new(t));
                 }
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
+                self.st.confirm_purge_legacy = None;
+                self.st.confirm_clear_screen_time = None;
+                self.st.confirm_clear_cache = None;
+                if *page == Page::Privacy {
+                    self.refresh_legacy_private_status();
+                } else if *page == Page::Diagnostics {
+                    self.st.refresh_capabilities();
+                }
             }
             _ => {}
         }
@@ -1776,7 +2053,7 @@ impl App {
         self.soft = false;
         self.switch_cursor = None;
         self.dirty |= topic::VIEW;
-        self.later(Tick::Trim, 5000);
+        self.later(Tick::Trim, self.st.adaptive_budget().trim_delay_ms);
         let mine = wins::foreground();
         if back && self.before != 0 && self.screens.iter().any(|s| s.input == mine) {
             // The window that was in front may be the one that was just closed.
@@ -1826,7 +2103,7 @@ impl App {
     // Things that happen to the user.
 
     fn notes(&mut self, e: notify::Event) {
-        if self.to.notes.is_none() {
+        if !self.st.cfg.reads_notifications() {
             // Read before they were switched off.
             return;
         }
@@ -2125,15 +2402,19 @@ impl App {
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
-        if was.look != now.look || was.general.language != now.general.language {
+        if was.look != now.look || was.general.language != now.general.language || was.performance != now.performance || was.alerts.do_not_disturb != now.alerts.do_not_disturb {
             if was.look.font != now.look.font {
                 self.gfx.shared.set_family(&now.look.font);
             }
             self.look();
-            if was.look.glass != now.look.glass {
+            if was.look.glass != now.look.glass || was.performance != now.performance {
                 self.wallpaper();
             }
             self.after(Tick::Restyle, 25);
+        }
+        self.st.diag_mode = runtime_mode(self.run.trial, self.run.safe_mode, now.general.replace_taskbar);
+        if was.feeds.screen_time && !now.feeds.screen_time {
+            self.used.1 = util::now();
         }
         if was.general.size != now.general.size || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens {
             let open = self.shown.panel.clone();
@@ -2154,6 +2435,23 @@ impl App {
         if !now.alerts.shots || !now.feeds.clipboard {
             self.drop_shot();
         }
+        if was.feeds.clipboard != now.feeds.clipboard {
+            let sync = crate::clips::clipboard_sync();
+            let target = now.feeds.clipboard && !self.run.restricted();
+            if sync.is_enabled() != target {
+                sync.set_enabled(target);
+                if !self.run.restricted() {
+                    if let Some(island) = &self.island {
+                        let _ = island.set_clipboard_enabled(now.feeds.clipboard);
+                    }
+                }
+            }
+            self.sync_clipboard_policy();
+            self.last_clip_sync_rev = sync.revision();
+            if !target {
+                self.clip_capture_rev = Some(0);
+            }
+        }
         if was.weather.town != now.weather.town {
             self.st.weather = None;
             self.st.towns.clear();
@@ -2163,12 +2461,14 @@ impl App {
             self.st.events.clear();
             self.later(Tick::Calendars, 0);
         }
-        if now.reads_notifications() != self.to.notes.is_some() {
-            self.to.notes = now.reads_notifications().then(|| notify::start(self.link.post(Msg::Notes)));
-            self.st.notes.clear();
-            self.st.notes_denied = false;
+        if now.reads_notifications() != was.reads_notifications() {
+            self.sync_hub_guards(self.wants_stats());
+            if !now.reads_notifications() {
+                self.st.notes.clear();
+                self.st.notes_denied = false;
+            }
         }
-        if was.alerts.agents != now.alerts.agents {
+        if was.alerts.agents != now.alerts.agents || was.ai.t3 != now.ai.t3 {
             self.after(Tick::Agents, 0);
         }
         if was.ai != now.ai {
@@ -2225,10 +2525,29 @@ impl App {
     pub fn quit(&mut self) {
         self.quit = true;
     }
+
+    fn island_providers(&self) -> goat_island::IslandProviders {
+        jobs::island_providers(&self.hubs, &self.to.notes, &self.to.media, &self.to.audio)
+    }
+
+    fn shutdown_hubs(&mut self) {
+        self.hub_guards = HubGuards::default();
+        self.island.take();
+        self.island_hwnd.store(0, Relaxed);
+        self.hubs.cancel_all();
+        let start = Instant::now();
+        let total = Duration::from_millis(1500);
+        let remaining = || total.saturating_sub(start.elapsed()).max(Duration::from_millis(50));
+        if let Some(levels) = self.levels_handle.take() {
+            let _ = levels.shutdown(remaining());
+        }
+        self.to.shutdown(remaining);
+    }
+
     fn leave(&mut self) {
         self.screen_time();
         self.save();
-        audio::stop_listening();
+        self.shutdown_hubs();
         keys::stop();
         tray::stop();
         self.screens.clear();
@@ -2246,6 +2565,213 @@ impl App {
     pub fn before(&self) -> isize {
         self.before
     }
+
+    fn on_clipboard_sync(&mut self) {
+        let sync = crate::clips::clipboard_sync();
+        let st = sync.state();
+        self.last_clip_sync_rev = st.revision;
+        self.st.clip_paused = st.paused;
+        if !st.enabled || st.paused {
+            self.clip_capture_rev = Some(0);
+            self.cancel_pending_clipboard();
+        }
+        if !self.run.restricted() && st.enabled != self.st.cfg.feeds.clipboard {
+            self.set(|c| c.feeds.clipboard = st.enabled);
+        }
+        self.dirty |= topic::PRIVACY | topic::VIEW;
+    }
+
+    pub fn refresh_legacy_private_status(&mut self) {
+        let clip_dir = file("Island").join("clipboard");
+        let island = goat_island::scan_legacy_private(&clip_dir.join("history.json"), &clip_dir.join("images"));
+        let stash_codes = self.st.stash.items.iter().filter(|i| matches!(i.kind, StashKind::Code { .. }) && !i.pinned).count();
+        self.st.legacy_private = Some(LegacyPrivateStatus { island, stash_codes });
+    }
+
+    pub fn purge_legacy_private_clipboard(&mut self) {
+        self.st.confirm_purge_legacy = None;
+        let stash_audit = self.audit_stash();
+        if stash_audit.changed() {
+            self.save();
+        }
+        let island_res = if let Some(island) = &self.island {
+            island.purge_legacy_private()
+        } else {
+            let clip_dir = file("Island").join("clipboard");
+            goat_island::purge_legacy_private(&clip_dir.join("history.json"), &clip_dir.join("images")).map_err(|e| e.to_string())
+        };
+        match island_res {
+            Ok(report) => {
+                let removed = report.legacy_items + stash_audit.purged_codes + stash_audit.invalid_image_paths;
+                self.refresh_legacy_private_status();
+                self.dirty |= topic::VIEW | topic::PRIVACY;
+                self.say(tr("Legacy private clipboard"), &tr("Removed {} legacy private items").replace("{}", &removed.to_string()));
+            }
+            Err(_) => {
+                self.refresh_legacy_private_status();
+                self.dirty |= topic::VIEW;
+                self.say(tr("Legacy private clipboard"), tr("That did not work"));
+            }
+        }
+    }
+
+    pub fn clear_screen_time(&mut self) {
+        self.st.confirm_clear_screen_time = None;
+        self.st.screen = Default::default();
+        self.unsaved.screen = false;
+        let _ = store::save(&file("screen.json"), &self.st.screen);
+        self.dirty |= topic::SCREEN | topic::VIEW;
+        self.say(tr("Screen time"), tr("Screen time history cleared"));
+    }
+
+    pub fn clear_cached_data(&mut self) {
+        self.st.confirm_clear_cache = None;
+        self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
+        self.st.towns.clear();
+        self.st.weather = None;
+        self.st.github.clear();
+        self.st.events.clear();
+        let _ = clear_cached_files(&util::data_dir());
+        self.gfx.trim();
+        util::give_back();
+        if self.st.cfg.weather.town.is_some() {
+            self.later(Tick::Weather, 0);
+        }
+        if !self.st.cfg.feeds.calendars.is_empty() {
+            self.later(Tick::Calendars, 0);
+        }
+        if !self.st.cfg.feeds.github.is_empty() {
+            self.later(Tick::Github, 0);
+        }
+        self.dirty |= topic::ICONS | topic::WEATHER | topic::GITHUB | topic::AGENDA | topic::VIEW;
+        self.say(tr("Clear cached data"), tr("Cached data cleared"));
+    }
+
+    pub fn exit_safe_mode(&mut self) {
+        if !self.run.trial {
+            let mut tracker = store::CrashTracker::load_from(&util::data_dir());
+            tracker.clear_safe_mode();
+            if let Err(e) = tracker.save_to(&util::data_dir()) {
+                self.say(tr("That did not work"), &e.to_string());
+                return;
+            }
+        }
+        self.run.safe_mode = false;
+        self.run.persistent_safe_mode = false;
+        self.st.safe_mode = false;
+        self.st.persistent_safe_mode = false;
+        self.st.diag_mode = runtime_mode(self.run.trial, false, self.st.cfg.general.replace_taskbar);
+        self.st.diag_hook_healthy = !self.run.restricted();
+        self.sync_clipboard_policy();
+        self.last_clip_sync_rev = crate::clips::clipboard_sync().revision();
+        if !self.run.trial {
+            crate::guard::start();
+        }
+        self.take_over();
+        self.after(Tick::Update, 1000);
+        self.dirty = topic::ALL;
+        self.say(tr("Safe mode"), tr("Normal mode restored"));
+    }
+
+    fn sync_recovered_device(&mut self) {
+        let gen = self.gfx.generation();
+        if let Some(island) = &self.island {
+            let _ = island.recover_device(self.gfx.drawing_device(), gen);
+        }
+        self.gpu_recovery.on_recovered(gen);
+        self.st.diag_gpu_generation = gen;
+        self.st.diag_gpu_recoveries = self.st.diag_gpu_recoveries.saturating_add(1);
+    }
+
+    fn release_takeover_for_degraded_exit(&mut self) {
+        self.shutdown_hubs();
+        keys::stop();
+        tray::stop();
+        self.screens.clear();
+        if !self.run.restricted() {
+            taskbar::give_back(Duration::ZERO);
+        }
+        self.quit = true;
+    }
+
+    fn handle_gpu_lost(&mut self) {
+        if self.gpu_recovery.degraded {
+            return;
+        }
+        if self.gfx.recover() {
+            self.sync_recovered_device();
+            for s in &mut self.screens {
+                s.recover_thumbs();
+            }
+            self.restyle();
+            for s in &mut self.screens {
+                let _ = s.refresh(&self.st, self.motion, &self.shown, topic::ALL);
+            }
+            return;
+        }
+        match self.gpu_recovery.on_device_lost() {
+            Some(goat_island::RecoveryAction::Retry { delay_ms, .. }) => self.after(Tick::GpuRecover, u64::from(delay_ms)),
+            Some(goat_island::RecoveryAction::ReleaseTakeover) => self.release_takeover_for_degraded_exit(),
+            None => {}
+        }
+    }
+
+    fn attempt_gpu_recovery(&mut self) {
+        if self.gpu_recovery.degraded {
+            return;
+        }
+        if self.gfx.recover() {
+            self.sync_recovered_device();
+            for s in &mut self.screens {
+                s.recover_thumbs();
+            }
+            self.restyle();
+            for s in &mut self.screens {
+                let _ = s.refresh(&self.st, self.motion, &self.shown, topic::ALL);
+            }
+            return;
+        }
+        match self.gpu_recovery.on_retry_failed() {
+            goat_island::RecoveryAction::Retry { delay_ms, .. } => self.after(Tick::GpuRecover, u64::from(delay_ms)),
+            goat_island::RecoveryAction::ReleaseTakeover => self.release_takeover_for_degraded_exit(),
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.shutdown_hubs();
+    }
+}
+
+fn reconcile_pending_close(pending: &mut HashMap<isize, Instant>, now: Instant, mut still_alive: impl FnMut(isize) -> bool) {
+    pending.retain(|&h, &mut at| still_alive(h) && now.saturating_duration_since(at) < Duration::from_secs(5));
+}
+
+fn is_high_contrast() -> bool {
+    use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    unsafe {
+        let mut hc = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+        SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, Some(&mut hc as *mut _ as _), Default::default()).is_ok()
+            && hc.dwFlags.contains(HCF_HIGHCONTRASTON)
+    }
+}
+
+/// Removes disposable cache artifacts while preserving user config, todos, events, stash, and screen time.
+pub fn clear_cached_files(data_dir: &std::path::Path) -> std::io::Result<()> {
+    for rel in ["claude.json", "crash.txt", "Island/ddc-skip.txt"] {
+        let p = data_dir.join(rel);
+        if p.exists() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    for dir_rel in ["calendars", "Island/update"] {
+        let d = data_dir.join(dir_rel);
+        if d.exists() {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+    Ok(())
 }
 
 /// Whether goat should step aside for a game.
@@ -2267,8 +2793,19 @@ pub fn start(run: Run) -> Result<()> {
     let mut app = App::new(run)?;
     if !app.run.hands_off {
         let island_dir = util::data_dir().join("Island");
-        app.island = Some(goat_island::Island::attach(island_dir, app.gfx.drawing_device(), app.run.restricted())
-            .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?);
+        let providers = app.island_providers();
+        let island = goat_island::Island::attach_with_providers(
+            island_dir,
+            app.gfx.drawing_device(),
+            app.gfx.generation(),
+            app.link_host(),
+            app.run.restricted(),
+            std::sync::Arc::new(ShellClipboardSync(crate::clips::clipboard_sync().clone())),
+            providers,
+        )
+        .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?;
+        app.island_hwnd.store(island.hwnd(), Relaxed);
+        app.island = Some(island);
     }
     app.main_loop();
     Ok(())
@@ -2335,5 +2872,53 @@ mod tests {
         assert!(!power_source_changed(base, Some(bat(80, true, false, false, Some(240)))));
         assert!(!power_source_changed(base, Some(bat(81, true, false, false, None))));
         assert!(!power_source_changed(None, None));
+    }
+
+    #[test]
+    fn pending_close_retains_live_windows_until_confirmed_closed_or_timed_out() {
+        let t0 = Instant::now();
+        let mut pending = HashMap::from([(101, t0), (102, t0), (103, t0)]);
+        // 101 closed immediately, 102 still alive (e.g. unsaved prompt), 103 alive until timeout.
+        reconcile_pending_close(&mut pending, t0 + Duration::from_millis(200), |h| h != 101);
+        assert!(!pending.contains_key(&101));
+        assert!(pending.contains_key(&102));
+        assert!(pending.contains_key(&103));
+
+        // 102 closes later; 103 stays alive past 5s and times out.
+        reconcile_pending_close(&mut pending, t0 + Duration::from_secs(6), |h| h == 103);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn shell_clipboard_sync_bridge_roundtrips_policy_state() {
+        use goat_island::ClipboardPolicySync as _;
+        let sync = goat_core::stash::ClipboardSync::shared(true);
+        let bridge = ShellClipboardSync(sync.clone());
+        assert!(bridge.state().enabled && !bridge.state().paused);
+        bridge.set_paused(true);
+        assert!(sync.is_paused());
+        bridge.set_enabled(false);
+        assert!(!sync.is_enabled());
+        bridge.add_skip_app("KeePass.exe");
+        assert_eq!(bridge.state().skip_apps, vec!["KeePass.exe".to_string()]);
+    }
+
+    #[test]
+    fn clear_cached_files_preserves_user_data() {
+        let dir = std::env::temp_dir().join(format!("goat-clear-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("calendars")).unwrap();
+        std::fs::create_dir_all(dir.join("Island").join("update")).unwrap();
+        for rel in ["config.toml", "todos.json", "events.json", "stash.json", "screen.json", "claude.json", "crash.txt", "calendars/cal.ics", "Island/ddc-skip.txt", "Island/update/rel.json"] {
+            std::fs::write(dir.join(rel), "x").unwrap();
+        }
+        clear_cached_files(&dir).unwrap();
+        for kept in ["config.toml", "todos.json", "events.json", "stash.json", "screen.json"] {
+            assert!(dir.join(kept).exists(), "{kept} must be preserved");
+        }
+        for cleared in ["claude.json", "crash.txt", "calendars/cal.ics", "Island/ddc-skip.txt", "Island/update/rel.json"] {
+            assert!(!dir.join(cleared).exists(), "{cleared} should be removed");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

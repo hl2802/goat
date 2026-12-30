@@ -2,14 +2,16 @@
 use goat_compose::Bitmap;
 use goat_core::agents::{Agent, Phase};
 use goat_core::color::{Color, Palette};
-use goat_core::config::{Agents, AppsOn, Config, Island};
+use goat_core::config::{effective_profile, AdaptiveBudget, Agents, AppsOn, Config, Island, PerformanceProfile};
 use goat_core::date::{minutes, Date};
 use goat_core::edit::TextBox;
 use goat_core::feeds::{Town, Weather};
 use goat_core::ics::Event;
+use goat_core::looks::DesignTokens;
 use goat_core::release::{Release, Version};
 use goat_core::stash::{Sort, Stash};
 use goat_core::store::{OwnEvent, ScreenTime, Todo};
+use goat_core::support::{CapabilityMatrix, CapabilityProbe, CapabilityStatus, ControlKind};
 use goat_core::tasks::Task;
 use goat_core::usage::Plan;
 use goat_platform as os;
@@ -85,10 +87,11 @@ pub enum Page {
     Ai,
     Feeds,
     Privacy,
+    Diagnostics,
     About,
 }
 impl Page {
-    pub const ALL: [Page; 11] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 12] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::Diagnostics, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -228,6 +231,17 @@ pub enum Act {
     Claude(Claude),
     /// Ask for a new version now.
     IslandSettings,
+    ExitSafeMode,
+    PauseClipboard,
+    ResumeClipboard,
+    ArmPurgeLegacyClipboard(bool),
+    PurgeLegacyClipboard,
+    ArmClearScreenTime(bool),
+    ClearScreenTime,
+    ArmClearCache(bool),
+    ClearCache,
+    CopyDiagnostics,
+    OpenSettingsUri(String),
     Update,
     ColorPicker,
     Quit,
@@ -345,6 +359,18 @@ pub enum Pill {
     Idle,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LegacyPrivateStatus {
+    pub island: goat_island::LegacyPrivateReport,
+    pub stash_codes: usize,
+}
+
+impl LegacyPrivateStatus {
+    pub fn any(&self) -> bool {
+        self.island.has_legacy_private() || self.stash_codes > 0
+    }
+}
+
 pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
@@ -435,6 +461,23 @@ pub struct State {
     pub main: isize,
     pub claude_ready: bool,
     pub autostart: bool,
+    pub safe_mode: bool,
+    pub persistent_safe_mode: bool,
+    pub game_active: bool,
+    pub high_contrast: bool,
+    pub clip_paused: bool,
+    pub legacy_private: Option<LegacyPrivateStatus>,
+    pub confirm_purge_legacy: Option<Instant>,
+    pub confirm_clear_screen_time: Option<Instant>,
+    pub confirm_clear_cache: Option<Instant>,
+    pub capabilities: CapabilityMatrix,
+    pub diag_mode: &'static str,
+    pub diag_gpu_generation: u64,
+    pub diag_gpu_recoveries: u64,
+    pub diag_hook_healthy: bool,
+    pub diag_conflict_count: usize,
+    pub diag_refusal_count: usize,
+    pub pending_close: HashMap<isize, Instant>,
 }
 
 impl State {
@@ -516,7 +559,94 @@ impl State {
             main: 0,
             claude_ready: false,
             autostart: false,
+            safe_mode: false,
+            persistent_safe_mode: false,
+            game_active: false,
+            high_contrast: false,
+            clip_paused: false,
+            legacy_private: None,
+            confirm_purge_legacy: None,
+            confirm_clear_screen_time: None,
+            confirm_clear_cache: None,
+            capabilities: CapabilityMatrix::default(),
+            diag_mode: "Coexist",
+            diag_gpu_generation: 1,
+            diag_gpu_recoveries: 0,
+            diag_hook_healthy: true,
+            diag_conflict_count: 0,
+            diag_refusal_count: 0,
+            pending_close: HashMap::new(),
         }
+    }
+    pub fn effective_performance_profile(&self) -> PerformanceProfile {
+        let on_battery_saver = self.battery.is_some_and(|b| b.saver);
+        let presentation_focus = self.cfg.alerts.do_not_disturb || self.timer.as_ref().is_some_and(|t| t.focus && t.paused.is_none());
+        effective_profile(self.cfg.performance.profile, self.cfg.performance.auto_adapt, on_battery_saver, self.game_active, presentation_focus)
+    }
+    pub fn adaptive_budget(&self) -> AdaptiveBudget {
+        AdaptiveBudget::for_profile(self.effective_performance_profile())
+    }
+    pub fn design_tokens(&self, scale: f32) -> DesignTokens {
+        let reduced_motion = !self.look.animations || self.adaptive_budget().reduced_motion;
+        DesignTokens::for_look_with_system(&self.cfg.look, self.pal.dark, Some(self.accent), self.high_contrast, reduced_motion, scale)
+    }
+    pub fn capability_probe(&self) -> CapabilityProbe {
+        let has_power = self.mode.is_some() || !self.plans.is_empty() || self.battery.is_some();
+        CapabilityProbe {
+            wifi: self.net.wifi,
+            wifi_location_blocked: self.net.blocked,
+            bluetooth: self.net.bluetooth,
+            brightness: !self.screens.is_empty(),
+            audio: !self.sound.devices.is_empty(),
+            mic: !self.in_use.microphone.is_empty(),
+            energy_saver: has_power.then_some(self.battery.is_some_and(|b| b.saver) || self.mode == Some(os::power::Mode::Efficiency)),
+            night_light: None,
+            nearby: None,
+            hotspot: None,
+            airplane: None,
+            live_captions: false,
+            project: false,
+            store_packaged: false,
+        }
+    }
+    pub fn refresh_capabilities(&mut self) {
+        self.capabilities = CapabilityMatrix::from_probe(&self.capability_probe());
+    }
+    pub fn diagnostics_snapshot(&self, data_dir: &std::path::Path, update_check_enabled: bool, auto_install_enabled: bool) -> DiagnosticsSnapshot {
+        let tracker = if self.diag_mode == "Trial" {
+            goat_core::store::CrashTracker::default()
+        } else {
+            goat_core::store::CrashTracker::load_from(data_dir)
+        };
+        let (working_set_bytes, handle_count) = process_memory_and_handles();
+        DiagnosticsSnapshot {
+            version: env!("CARGO_PKG_VERSION"),
+            arch: std::env::consts::ARCH,
+            windows_build: windows_build_string(),
+            mode: self.diag_mode,
+            performance_profile: profile_name(self.effective_performance_profile()),
+            auto_adapt: self.cfg.performance.auto_adapt,
+            d3d11_generation: self.diag_gpu_generation,
+            d3d11_recoveries: self.diag_gpu_recoveries,
+            hook_healthy: self.diag_hook_healthy,
+            conflict_count: self.diag_conflict_count,
+            refusal_count: self.diag_refusal_count,
+            working_set_bytes,
+            handle_count,
+            shell_config_exists: data_dir.join("config.toml").exists(),
+            island_config_exists: data_dir.join("Island").join("config.toml").exists(),
+            crash_log_exists: data_dir.join("crash.txt").exists(),
+            persistent_safe_mode: self.persistent_safe_mode || tracker.persistent_safe_mode,
+            crash_streak_count: tracker.recent_crashes.len(),
+            update_check_enabled,
+            auto_install_enabled,
+            capabilities: self.capabilities.clone(),
+        }
+    }
+    pub fn redacted_diagnostics(&self) -> String {
+        let data_dir = os::util::data_dir();
+        let snap = self.diagnostics_snapshot(&data_dir, crate::update::CHECK_UPDATES_ENABLED, crate::update::AUTO_INSTALL_ENABLED);
+        format_diagnostics_report(&snap)
     }
     pub fn today(&self) -> Date {
         Date::of(self.now)
@@ -661,6 +791,155 @@ impl State {
     pub fn unread(&self) -> usize {
         self.notes.len()
     }
+}
+
+pub fn profile_name(p: PerformanceProfile) -> &'static str {
+    match p {
+        PerformanceProfile::Eco => "Eco",
+        PerformanceProfile::Balanced => "Balanced",
+        PerformanceProfile::Performance => "Performance",
+        PerformanceProfile::Gaming => "Gaming",
+        PerformanceProfile::Presentation => "Presentation",
+    }
+}
+
+pub fn runtime_mode(trial: bool, safe_mode: bool, replace_taskbar: bool) -> &'static str {
+    if safe_mode {
+        "SafeMode"
+    } else if trial {
+        "Trial"
+    } else if replace_taskbar {
+        "Enhanced"
+    } else {
+        "Coexist"
+    }
+}
+
+pub fn process_memory_and_handles() -> (u64, u32) {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    unsafe {
+        let proc = GetCurrentProcess();
+        let mut handles = 0u32;
+        let _ = GetProcessHandleCount(proc, &mut handles);
+        let mut pmc = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        let mem = if GetProcessMemoryInfo(proc, &mut pmc, pmc.cb).is_ok() { pmc.WorkingSetSize as u64 } else { 0 };
+        (mem, handles)
+    }
+}
+
+pub fn windows_build_string() -> String {
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    const PATH: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let build = os::util::reg_text(HKEY_LOCAL_MACHINE, PATH, "CurrentBuildNumber").unwrap_or_else(|| "unknown".into());
+    match os::util::reg_u32(HKEY_LOCAL_MACHINE, PATH, "UBR") {
+        Some(ubr) => format!("{build}.{ubr}"),
+        None => build,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiagnosticsSnapshot {
+    pub version: &'static str,
+    pub arch: &'static str,
+    pub windows_build: String,
+    pub mode: &'static str,
+    pub performance_profile: &'static str,
+    pub auto_adapt: bool,
+    pub d3d11_generation: u64,
+    pub d3d11_recoveries: u64,
+    pub hook_healthy: bool,
+    pub conflict_count: usize,
+    pub refusal_count: usize,
+    pub working_set_bytes: u64,
+    pub handle_count: u32,
+    pub shell_config_exists: bool,
+    pub island_config_exists: bool,
+    pub crash_log_exists: bool,
+    pub persistent_safe_mode: bool,
+    pub crash_streak_count: usize,
+    pub update_check_enabled: bool,
+    pub auto_install_enabled: bool,
+    pub capabilities: CapabilityMatrix,
+}
+
+pub fn capability_counts(matrix: &CapabilityMatrix) -> (usize, usize, usize, usize) {
+    let (mut supported, mut limited, mut fallback, mut unavailable) = (0, 0, 0, 0);
+    for (_, status) in matrix.iter() {
+        match status {
+            CapabilityStatus::Supported => supported += 1,
+            CapabilityStatus::Limited(_) => limited += 1,
+            CapabilityStatus::FallbackSettings(_) => fallback += 1,
+            CapabilityStatus::Unavailable(_) => unavailable += 1,
+        }
+    }
+    (supported, limited, fallback, unavailable)
+}
+
+pub fn control_label(kind: ControlKind) -> &'static str {
+    match kind {
+        ControlKind::Wifi => "Wi-Fi",
+        ControlKind::Bluetooth => "Bluetooth",
+        ControlKind::Brightness => "Brightness",
+        ControlKind::Volume => "Volume",
+        ControlKind::Mic => "Microphone",
+        ControlKind::EnergySaver => "Energy Saver",
+        ControlKind::NightLight => "Night Light",
+        ControlKind::Nearby => "Nearby Sharing",
+        ControlKind::Hotspot => "Mobile Hotspot",
+        ControlKind::Airplane => "Airplane Mode",
+        ControlKind::LiveCaptions => "Live Captions",
+        ControlKind::Cast => "Cast",
+        ControlKind::Project => "Project",
+        ControlKind::Accessibility => "Accessibility",
+    }
+}
+
+pub fn format_diagnostics_report(d: &DiagnosticsSnapshot) -> String {
+    let (supported, limited, fallback, unavailable) = capability_counts(&d.capabilities);
+    let working_mb = d.working_set_bytes as f64 / (1024.0 * 1024.0);
+    let caps = ControlKind::ALL
+        .iter()
+        .map(|k| {
+            let s = match d.capabilities.status(*k) {
+                CapabilityStatus::Supported => "supported",
+                CapabilityStatus::Limited(_) => "limited",
+                CapabilityStatus::FallbackSettings(_) => "fallback-settings",
+                CapabilityStatus::Unavailable(_) => "unavailable",
+            };
+            format!("{}:{s}", control_label(*k))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "product: {} {}\narch: {}\nwindows_build: {}\nmode: {}\nperformance_profile: {} (auto_adapt={})\nd3d11_generation: {}\nd3d11_recoveries: {}\nhook_health: {}\nconflict_count: {}\nrefusal_count: {}\nprocess_working_set_mb: {:.1}\nprocess_handles: {}\ncapability_summary: supported={} limited={} fallback={} unavailable={}\ncapabilities: {}\nshell_config_exists: {}\nisland_config_exists: {}\ncrash_log_exists: {}\npersistent_safe_mode: {}\ncrash_streak_count: {}\nupdate_check_enabled: {}\nauto_install_enabled: {}",
+        goat_core::APP,
+        d.version,
+        d.arch,
+        d.windows_build,
+        d.mode,
+        d.performance_profile,
+        d.auto_adapt,
+        d.d3d11_generation,
+        d.d3d11_recoveries,
+        if d.hook_healthy { "healthy" } else { "degraded" },
+        d.conflict_count,
+        d.refusal_count,
+        working_mb,
+        d.handle_count,
+        supported,
+        limited,
+        fallback,
+        unavailable,
+        caps,
+        d.shell_config_exists,
+        d.island_config_exists,
+        d.crash_log_exists,
+        d.persistent_safe_mode,
+        d.crash_streak_count,
+        d.update_check_enabled,
+        d.auto_install_enabled,
+    )
 }
 
 #[cfg(test)]

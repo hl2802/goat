@@ -106,21 +106,34 @@ impl App {
                 c.bar.icons.remove(&id);
             }),
             Act::CloseApp(id) => {
+                let mut sent = false;
+                let mut denied = false;
                 for h in self.windows_of(&id, at.monitor) {
-                    wins::close(h);
+                    if wins::close(h) {
+                        self.st.pending_close.insert(h, Instant::now());
+                        sent = true;
+                    } else {
+                        denied = true;
+                    }
+                }
+                if sent {
+                    self.dirty |= topic::APPS | topic::VIEW;
+                    self.after(Tick::Windows, 150);
+                } else if denied {
+                    self.say(tr("Windows did not allow it"), &self.st.app_name(&id));
                 }
             }
             Act::EndTask(id) => {
                 let mut pids: Vec<u32> = self.st.wins.iter().filter(|w| self.st.owner.get(&w.hwnd) == Some(&id)).map(|w| w.pid).collect();
                 pids.sort_unstable();
                 pids.dedup();
-                let failed = pids.into_iter().filter(|p| !wins::end_task(*p)).count();
+                let failed = pids.into_iter().filter(|p| !end_process_safely(*p)).count();
                 if failed > 0 {
                     self.say(tr("Windows did not allow it"), &self.st.app_name(&id));
                 }
             }
             Act::EndProcess(pid) => {
-                if !wins::end_task(pid) {
+                if !end_process_safely(pid) {
                     self.say(tr("Windows did not allow it"), "");
                 }
             }
@@ -130,13 +143,13 @@ impl App {
             }
             Act::ShowDesktop => self.show_desktop(),
             Act::CloseWindow(h) => {
-                wins::close(h);
-                self.st.wins.retain(|x| x.hwnd != h);
-                self.st.switch.retain(|x| *x != h);
-                self.switch_all.retain(|x| *x != h);
-                self.st.selected = self.st.selected.min(self.st.switch.len().saturating_sub(1));
-                self.dirty |= topic::ALL;
-                self.after(Tick::Windows, 200);
+                if wins::close(h) {
+                    self.st.pending_close.insert(h, Instant::now());
+                    self.dirty |= topic::APPS | topic::VIEW;
+                    self.after(Tick::Windows, 150);
+                } else {
+                    self.say(tr("Windows did not allow it"), "");
+                }
             }
 
             Act::Media(c) => {
@@ -403,6 +416,52 @@ impl App {
                     island.settings();
                 }
             }
+            Act::ExitSafeMode => self.exit_safe_mode(),
+            Act::PauseClipboard => {
+                crate::clips::clipboard_sync().set_paused(true);
+                self.sync_clipboard_policy();
+                self.dirty |= topic::VIEW | topic::PRIVACY;
+            }
+            Act::ResumeClipboard => {
+                crate::clips::clipboard_sync().set_paused(false);
+                self.sync_clipboard_policy();
+                self.dirty |= topic::VIEW | topic::PRIVACY;
+            }
+            Act::ArmPurgeLegacyClipboard(arm) => {
+                self.st.confirm_purge_legacy = arm.then(Instant::now);
+                self.dirty |= topic::VIEW;
+            }
+            Act::PurgeLegacyClipboard => self.purge_legacy_private_clipboard(),
+            Act::ArmClearScreenTime(arm) => {
+                self.st.confirm_clear_screen_time = arm.then(Instant::now);
+                self.dirty |= topic::VIEW;
+            }
+            Act::ClearScreenTime => self.clear_screen_time(),
+            Act::ArmClearCache(arm) => {
+                self.st.confirm_clear_cache = arm.then(Instant::now);
+                self.dirty |= topic::VIEW;
+            }
+            Act::ClearCache => self.clear_cached_data(),
+            Act::CopyDiagnostics => {
+                let report = self.st.redacted_diagnostics();
+                if self.copy(&report) {
+                    self.say(tr("Diagnostics"), tr("Copied redacted diagnostics"));
+                } else {
+                    self.say(tr("Diagnostics"), tr("That did not work"));
+                }
+            }
+            Act::OpenSettingsUri(uri) => {
+                if is_allowed_settings_uri(&uri) {
+                    self.expect();
+                    self.close(false);
+                    util::thread("open-settings", move || {
+                        util::open(&uri);
+                    });
+                } else {
+                    self.st.diag_refusal_count += 1;
+                    self.say(tr("Windows did not allow it"), "");
+                }
+            }
             Act::Update => {
                 if let (Some(r), false) = (self.st.update.newer().cloned(), self.st.update.busy()) {
                     self.st.update.stage = Stage::Fetching(0.0);
@@ -651,5 +710,61 @@ impl App {
         self.st.todos.retain(|t| !(t.done && t.day < today));
         let old = self.st.now - 90 * 86400;
         self.st.own.retain(|e| e.start > old);
+    }
+}
+
+fn end_process_safely(pid: u32) -> bool {
+    let Some(identity) = util::process_identity(pid) else {
+        return false;
+    };
+    if !wins::ProcessActionPolicy::allows_identity(identity) {
+        return false;
+    }
+    wins::end_verified(identity)
+}
+
+/// S20 allowlist for Windows Settings URIs opened by Quick Controls and Privacy Center.
+pub fn is_allowed_settings_uri(uri: &str) -> bool {
+    if uri == "ms-settings:" || uri == "ms-settings-connectabledevices:devicediscovery" {
+        return true;
+    }
+    if let Some(page) = uri.strip_prefix("ms-settings:") {
+        return !page.is_empty() && page.len() <= 64 && page.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use goat_core::support::{ControlKind, LOCATION_SETTINGS_URI};
+
+    #[test]
+    fn settings_uri_allowlist_accepts_documented_pages_and_rejects_unsafe_uris() {
+        assert!(is_allowed_settings_uri("ms-settings:"));
+        assert!(is_allowed_settings_uri(LOCATION_SETTINGS_URI));
+        assert!(is_allowed_settings_uri("ms-settings:privacy-notifications"));
+        assert!(is_allowed_settings_uri("ms-settings:notifications"));
+        assert!(is_allowed_settings_uri("ms-settings:powersleep"));
+        assert!(is_allowed_settings_uri("ms-settings:network"));
+        for kind in ControlKind::ALL {
+            assert!(is_allowed_settings_uri(kind.fallback_uri()), "{kind:?}: {}", kind.fallback_uri());
+        }
+
+        for bad in [
+            "",
+            "ms-settings: ",
+            "ms-settings:../system32",
+            "ms-settings:network;calc.exe",
+            "ms-settings:network calc",
+            "ms-settings:network?arg=1",
+            "http://example.com",
+            "https://example.com",
+            "file:///C:/Windows/System32/cmd.exe",
+            "ms-msdt:/id",
+            "powershell.exe",
+        ] {
+            assert!(!is_allowed_settings_uri(bad), "{bad:?} must be rejected");
+        }
     }
 }

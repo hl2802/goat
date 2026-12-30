@@ -6,6 +6,7 @@ use crate::ui::*;
 use goat_core::config::*;
 use goat_core::i18n::{plural, tr};
 use goat_core::release::Version;
+use goat_core::support::{CapabilityStatus, ControlKind};
 use goat_core::usage::seats;
 use goat_core::{rect, Rect};
 use std::rc::Rc;
@@ -28,6 +29,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::Ai => (g::BOLT, tr("AI limits")),
         Page::Feeds => (g::GLOBE, tr("Weather and accounts")),
         Page::Privacy => (g::SHIELD, tr("Privacy")),
+        Page::Diagnostics => (g::SPEED, tr("Diagnostics")),
         Page::About => (g::INFO, tr("About")),
     }
 }
@@ -126,6 +128,27 @@ impl List<'_, '_, '_> {
     fn pick(&mut self, title: &str, sub: &str, items: &[Pick]) {
         self.choose(title, sub, &items.iter().map(|(l, on, f)| (l.to_string(), *on, Act::Set(f.clone()))).collect::<Vec<_>>());
     }
+    fn pick_wide(&mut self, title: &str, sub: &str, items: &[Pick]) {
+        let h = if sub.is_empty() { 94.0 } else { 108.0 };
+        let r = self.a.cut_top(h).inset(0.0, 3.0);
+        if self.dry {
+            return;
+        }
+        let c = self.ui.c;
+        self.ui.p.fill(r, ROW_RADIUS, c.card);
+        let q = r.inset(ROW_PAD, 0.0);
+        if sub.is_empty() {
+            self.ui.text(title, rect(q.x, q.y + 12.0, q.w, 20.0), 13.5, 400, c.text);
+        } else {
+            self.ui.text(title, rect(q.x, q.y + 10.0, q.w, 20.0), 13.5, 400, c.text);
+            self.ui.text(sub, rect(q.x, q.y + 30.0, q.w, 18.0), 12.0, 400, c.faint);
+        }
+        let seg_rect = rect(q.x, r.bottom() - 44.0, q.w, 34.0);
+        let from = self.ui.out.spots.len();
+        let seg_items: Vec<_> = items.iter().map(|(l, on, f)| (l.to_string(), *on, Act::Set(f.clone()))).collect();
+        self.ui.segments(seg_rect, &seg_items);
+        self.ui.out.spots[from..].iter_mut().for_each(|s| s.detail = title.into());
+    }
     fn choose(&mut self, title: &str, sub: &str, items: &[(String, bool, Act)]) {
         let w = items.iter().map(|i| self.ui.p.measure(&i.0, 12.5, 600)).fold(0.0, f32::max) + 26.0;
         let w = (w * items.len() as f32).min((self.a.w - 2.0 * ROW_PAD) * 0.62);
@@ -166,6 +189,32 @@ impl List<'_, '_, '_> {
         let r = self.a.cut_top(h + 12.0);
         if !self.dry {
             self.ui.para(s, rect(r.x + 4.0, r.y + 4.0, w, h), 12.5, self.ui.c.dim);
+        }
+    }
+    fn diagnostic(&mut self, name: &str, value: &str, ok: Option<bool>) {
+        let r = self.a.cut_top(44.0).inset(0.0, 2.5);
+        if !self.dry {
+            self.ui.diagnostic_row(r, name, value, ok);
+        }
+    }
+    fn capability(&mut self, kind: ControlKind, status: CapabilityStatus) {
+        let label = control_label(kind);
+        let badge_text = match status {
+            CapabilityStatus::Supported => tr("Supported"),
+            CapabilityStatus::Limited(_) => tr("Limited"),
+            CapabilityStatus::FallbackSettings(_) => tr("Windows settings"),
+            CapabilityStatus::Unavailable(_) => tr("Unavailable"),
+        };
+        let sub = match status {
+            CapabilityStatus::Supported => "",
+            CapabilityStatus::Limited(reason) | CapabilityStatus::Unavailable(reason) => reason,
+            CapabilityStatus::FallbackSettings(uri) => uri,
+        };
+        let badge_w = (self.ui.p.measure(badge_text, self.ui.tokens.font_sm, 600) + 24.0).max(96.0);
+        if let Some(q) = self.row(label, sub, badge_w) {
+            let act = status.fallback_uri().map(|uri| Act::OpenSettingsUri(uri.to_string()));
+            let r = rect(q.right() - badge_w, q.cy() - 13.0, badge_w, 26.0);
+            self.ui.capability_badge(r, status, badge_text, act);
         }
     }
 }
@@ -213,6 +262,32 @@ fn rows(l: &mut List, p: Page) {
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
             l.toggle(tr("Step aside for games"), tr("Hides the bar in full-screen games. Win and Alt+Tab follow your shortcut settings"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
+            l.section(tr("Performance"));
+            let effective = st.effective_performance_profile();
+            let perf_sub = if cfg.performance.auto_adapt && effective != cfg.performance.profile {
+                format!("{}: {}", tr("Active now"), profile_name(effective))
+            } else {
+                tr("Balances responsiveness, animation budget, and GPU memory trimming").to_string()
+            };
+            l.pick_wide(
+                tr("Performance profile"),
+                &perf_sub,
+                picks!(
+                    cfg.performance.profile,
+                    performance.profile;
+                    tr("Eco") => PerformanceProfile::Eco,
+                    tr("Balanced") => PerformanceProfile::Balanced,
+                    tr("Performance") => PerformanceProfile::Performance,
+                    tr("Gaming") => PerformanceProfile::Gaming,
+                    tr("Presentation") => PerformanceProfile::Presentation
+                ),
+            );
+            l.toggle(
+                tr("Adapt automatically"),
+                tr("Switches to Eco on battery saver, Gaming in games, and Presentation in Focus or Do Not Disturb"),
+                cfg.performance.auto_adapt,
+                |c| c.performance.auto_adapt ^= true,
+            );
         }
         Page::Look => {
             l.section(tr("Glass"));
@@ -321,7 +396,13 @@ fn rows(l: &mut List, p: Page) {
             l.section("T3 Code");
             l.pick(
                 tr("Agents"),
-                if st.found.t3.is_some() { tr("The pill tells, a click opens the thread") } else { tr("T3 Code is not on this computer") },
+                if !cfg.ai.t3 {
+                    tr("Nothing is read")
+                } else if st.found.t3.is_some() {
+                    tr("The pill tells, a click opens the thread")
+                } else {
+                    tr("T3 Code is not on this computer")
+                },
                 picks!(cfg.alerts.agents, alerts.agents; tr("Off") => Agents::Off, tr("When needed") => Agents::Needed, tr("Also when done") => Agents::All),
             );
             l.section(tr("From other programs"));
@@ -330,9 +411,9 @@ fn rows(l: &mut List, p: Page) {
                 l.button(&st.app_name(id), tr("Muted"), tr("Unmute"), Act::Set(Rc::new(move |c| c.alerts.muted.retain(|x| *x != k))));
             }
             if st.notes_denied {
-                l.button(tr("Windows is not sharing notifications"), tr("Allow access in Windows settings"), tr("Open settings"), Act::Url("ms-settings:privacy-notifications".into()));
+                l.button(tr("Windows is not sharing notifications"), tr("Allow access in Windows settings"), tr("Open settings"), Act::OpenSettingsUri("ms-settings:privacy-notifications".into()));
             }
-            l.button(tr("Windows shows its own banners too"), tr("You can switch them off there"), tr("Open settings"), Act::Url("ms-settings:notifications".into()));
+            l.button(tr("Windows shows its own banners too"), tr("You can switch them off there"), tr("Open settings"), Act::OpenSettingsUri("ms-settings:notifications".into()));
         }
         Page::Keys => {
             l.section(tr("Taken over from Windows"));
@@ -370,25 +451,29 @@ fn rows(l: &mut List, p: Page) {
         }
         Page::Ai => {
             l.section(tr("Where the numbers come from"));
-            match st.found.t3 {
-                Some(n) => {
-                    let sub = format!("{} {}", tr("Found:"), plural(n as u64, "account with limits", "accounts with limits"));
-                    l.toggle("T3 Code", &sub, cfg.ai.t3, |c| c.ai.t3 ^= true)
-                }
-                None => {
-                    l.row("T3 Code", tr("Not on this PC. It knows the limits of all accounts you use in it"), 0.0);
-                }
-            }
+            let t3_sub = if !cfg.ai.t3 {
+                tr("Nothing is read").to_string()
+            } else if let Some(n) = st.found.t3 {
+                format!("{} {}", tr("Found:"), plural(n as u64, "account with limits", "accounts with limits"))
+            } else {
+                tr("Not on this PC. It knows the limits of all accounts you use in it").to_string()
+            };
+            l.toggle("T3 Code", &t3_sub, cfg.ai.t3, |c| c.ai.t3 ^= true);
             let (now, sub) = match (cfg.ai.claude, st.claude_ready, st.found.claude) {
                 (true, true, _) => (Claude::Code, tr("Connected: limits update while you use it")),
                 (true, _, true) => (Claude::App, tr("Claude Code also tells when limits start over")),
-                (false, _, true) => (Claude::Off, tr("Nothing is read")),
-                _ => (Claude::Off, tr("Reads your limits from Claude Code, never your account")),
+                (true, false, false) => (Claude::App, tr("Claude Code was not found on this computer")),
+                (false, _, _) => (Claude::Off, tr("Nothing is read")),
             };
             let mut ways = vec![(tr("Off"), Claude::Off), (tr("App"), Claude::App), ("Claude Code", Claude::Code)];
-            ways.retain(|w| w.1 != Claude::App || st.found.claude);
+            ways.retain(|w| w.1 != Claude::App || !cfg.ai.claude || st.found.claude);
             l.choose("Claude", sub, &ways.into_iter().map(|(n, c)| (n.to_string(), now == c, Act::Claude(c))).collect::<Vec<_>>());
-            l.toggle("Codex", tr("Reads what it writes down on this PC"), cfg.ai.codex, |c| c.ai.codex ^= true);
+            l.toggle(
+                "Codex",
+                if cfg.ai.codex { tr("Reads what it writes down on this PC") } else { tr("Nothing is read") },
+                cfg.ai.codex,
+                |c| c.ai.codex ^= true,
+            );
             for (i, s) in cfg.ai.sources.iter().enumerate() {
                 let name = if s.starts_with("https://") { short_url(s) } else { goat_platform::util::file_stem(s) };
                 let sub = match st.found.own.get(i) {
@@ -460,13 +545,139 @@ fn rows(l: &mut List, p: Page) {
         Page::Privacy => {
             l.section(tr("What stays here"));
             l.note(tr("There is no account and no tracking. Notes, clipboard and screen time live in one folder on this PC and are never sent anywhere."));
-            l.note(tr("Login codes are forgotten when goat closes, unless you pin one. Notifications are only read while the home panel, the pill or login codes need them."));
+            l.note(tr("Password-manager copies and cloud-restricted clipboard items are skipped by policy. Login codes are forgotten when goat closes, unless you pin one."));
+            l.section(tr("Clipboard"));
             l.toggle(tr("Remember what I copy"), tr("Passwords from password managers are always skipped"), cfg.feeds.clipboard, |c| c.feeds.clipboard ^= true);
+            if cfg.feeds.clipboard {
+                if st.clip_paused {
+                    l.button(tr("Clipboard capture"), tr("Paused"), tr("Resume"), Act::ResumeClipboard);
+                } else {
+                    l.button(tr("Clipboard capture"), tr("Active"), tr("Pause"), Act::PauseClipboard);
+                }
+            }
+            let legacy_sub = match &st.legacy_private {
+                Some(status) if status.any() => tr("Unsealed legacy items or unpinned login codes were found"),
+                Some(_) => tr("No unsealed legacy private items found"),
+                None => "",
+            };
+            let armed_legacy = st.confirm_purge_legacy.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5));
+            if armed_legacy {
+                l.choose(
+                    tr("Purge legacy private items?"),
+                    legacy_sub,
+                    &[(tr("Purge").into(), false, Act::PurgeLegacyClipboard), (tr("Cancel").into(), false, Act::ArmPurgeLegacyClipboard(false))],
+                );
+            } else {
+                l.button(tr("Legacy private clipboard"), legacy_sub, tr("Purge legacy private items"), Act::ArmPurgeLegacyClipboard(true));
+            }
+            l.section(tr("AI usage"));
+            l.note(tr("Disabled AI providers never read local caches, files, or conversations."));
+            l.toggle("T3 Code", if cfg.ai.t3 { tr("Opted in") } else { tr("Nothing is read") }, cfg.ai.t3, |c| c.ai.t3 ^= true);
+            l.switch("Claude", if cfg.ai.claude { tr("Opted in") } else { tr("Nothing is read") }, cfg.ai.claude, Act::Claude(if cfg.ai.claude { Claude::Off } else { Claude::App }));
+            l.toggle("Codex", if cfg.ai.codex { tr("Opted in") } else { tr("Nothing is read") }, cfg.ai.codex, |c| c.ai.codex ^= true);
+            l.button(tr("AI limits"), "", tr("Settings"), Act::Open(What::Settings(Page::Ai)));
+            l.section(tr("Screen time"));
+            l.toggle(tr("Record screen time"), tr("Counts active foreground app time locally on this PC"), cfg.feeds.screen_time, |c| c.feeds.screen_time ^= true);
+            let armed_screen = st.confirm_clear_screen_time.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5));
+            if armed_screen {
+                l.choose(
+                    tr("Clear screen time history?"),
+                    "",
+                    &[(tr("Clear").into(), false, Act::ClearScreenTime), (tr("Cancel").into(), false, Act::ArmClearScreenTime(false))],
+                );
+            } else {
+                l.button(tr("Screen time history"), "", tr("Clear history"), Act::ArmClearScreenTime(true));
+            }
+            l.section(tr("Notifications"));
+            let notif_scope = if !cfg.reads_notifications() {
+                tr("Disabled: notifications are not read")
+            } else if st.notes_denied {
+                tr("Blocked by Windows privacy settings")
+            } else {
+                tr("Read only while the home panel, pill, or login codes use them")
+            };
+            if st.notes_denied {
+                l.button(tr("Notification access"), notif_scope, tr("Open settings"), Act::OpenSettingsUri("ms-settings:privacy-notifications".into()));
+            } else {
+                l.button(tr("Notification access"), notif_scope, tr("Settings"), Act::Open(What::Settings(Page::Alerts)));
+            }
             l.section(tr("What goes online"));
-            l.note(tr("Optional online features: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser."));
+            let https_ai = cfg.ai.sources.iter().filter(|s| s.starts_with("https://")).count();
+            let feeds_summary = format!(
+                "{}: {} · {}: {} · GitHub: {} · {}: {} · AI URLs: {}",
+                tr("Weather"),
+                if cfg.weather.town.is_some() { tr("On") } else { tr("Off") },
+                tr("Calendars"),
+                cfg.feeds.calendars.len(),
+                if cfg.feeds.github.is_empty() { tr("Off") } else { tr("On") },
+                tr("Updates"),
+                if cfg.general.updates { tr("On") } else { tr("Off") },
+                https_ai,
+            );
+            l.note(&feeds_summary);
+            l.note(tr("Optional online features: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub, and update checks. Web searches open in your browser."));
+            l.section(tr("Your data"));
             l.button(tr("Your data"), "", tr("Open folder"), Act::Url(goat_platform::util::data_dir().to_string_lossy().into_owned()));
+            let armed_cache = st.confirm_clear_cache.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5));
+            if armed_cache {
+                l.choose(
+                    tr("Clear cached data?"),
+                    tr("Removes cached weather, calendars, and icons; keeps notes, tasks, clipboard, and settings"),
+                    &[(tr("Clear").into(), false, Act::ClearCache), (tr("Cancel").into(), false, Act::ArmClearCache(false))],
+                );
+            } else {
+                l.button(tr("Cached data"), tr("Icons, weather, and downloaded calendar copies"), tr("Clear cached data"), Act::ArmClearCache(true));
+            }
+        }
+        Page::Diagnostics => {
+            let snap = st.diagnostics_snapshot(
+                &goat_platform::util::data_dir(),
+                crate::update::CHECK_UPDATES_ENABLED,
+                crate::update::AUTO_INSTALL_ENABLED,
+            );
+            l.section(tr("Diagnostics"));
+            l.note(tr("Redacted system report: excludes usernames, folder paths, clipboard items, window titles, notes, URLs, and secrets."));
+            l.button(tr("Redacted diagnostics"), "", tr("Copy redacted diagnostics"), Act::CopyDiagnostics);
+            l.diagnostic(tr("Version"), &format!("{} ({})", snap.version, snap.arch), Some(true));
+            l.diagnostic(tr("Windows build"), &snap.windows_build, Some(true));
+            l.diagnostic(tr("Runtime mode"), snap.mode, Some(!st.safe_mode));
+            l.diagnostic(
+                tr("Performance profile"),
+                &format!("{} ({})", snap.performance_profile, if snap.auto_adapt { tr("Auto") } else { tr("Manual") }),
+                Some(true),
+            );
+            l.diagnostic(
+                tr("D3D11 device"),
+                &format!("gen {}, {} recoveries", snap.d3d11_generation, snap.d3d11_recoveries),
+                Some(snap.d3d11_recoveries == 0),
+            );
+            l.diagnostic(tr("Hook health"), if snap.hook_healthy { tr("Healthy") } else { tr("Paused") }, Some(snap.hook_healthy));
+            l.diagnostic(
+                tr("Conflicts and refusals"),
+                &format!("{} / {}", snap.conflict_count, snap.refusal_count),
+                Some(snap.conflict_count == 0 && snap.refusal_count == 0),
+            );
+            l.diagnostic(
+                tr("Memory and handles"),
+                &format!("{:.1} MB · {} handles", snap.working_set_bytes as f64 / (1024.0 * 1024.0), snap.handle_count),
+                Some(true),
+            );
+            l.section(tr("Quick Controls capabilities"));
+            for (kind, status) in snap.capabilities.iter() {
+                l.capability(kind, status);
+            }
         }
         Page::About => {
+            if st.safe_mode {
+                l.section(tr("Safe mode"));
+                let notice = if st.persistent_safe_mode {
+                    tr("Repeated crashes were detected. Taskbar takeover, global hotkeys, and clipboard capture are paused.")
+                } else {
+                    tr("Running in safe mode without taskbar takeover, hotkeys, or clipboard capture.")
+                };
+                l.note(notice);
+                l.button(tr("Safe mode"), "", tr("Exit safe mode"), Act::ExitSafeMode);
+            }
             l.section(goat_core::APP);
             let title = format!("{} {}", tr("Version"), Version::own());
             let (sub, label) = if let Some(r) = st.update.newer() {
@@ -476,6 +687,7 @@ fn rows(l: &mut List, p: Page) {
             };
             l.button(&title, sub, &label, Act::Open(What::Update));
             l.toggle(tr("Look for new versions"), "", cfg.general.updates, |c| c.general.updates ^= true);
+            l.button(tr("Diagnostics"), tr("System health, capabilities, and redacted report"), tr("Open"), Act::Open(What::Settings(Page::Diagnostics)));
             l.note(tr("Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));
             l.button(tr("Quit"), tr("The Windows taskbar comes back at once"), tr("Quit"), Act::Quit);
         }
@@ -522,4 +734,51 @@ fn accent(l: &mut List) {
 fn short_url(u: &str) -> String {
     let host = u.split("//").nth(1).unwrap_or(u).split('/').next().unwrap_or(u);
     format!("{host}/…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render_page(st: &State, p: Page) -> Out {
+        use windows::Win32::System::WinRT::*;
+        let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+        let _queue = unsafe { CreateDispatcherQueueController(queue) };
+        let gfx = goat_compose::Gfx::new().unwrap();
+        let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+        let mut out = Out::default();
+        gfx.offscreen(900, 1200, 1.0, |painter| {
+            let mut ui = Ui::with_tokens(painter, st, ctx, st.design_tokens(1.0));
+            draw(&mut ui, p);
+            body(&mut ui, p);
+            out = ui.out;
+        })
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn settings_pages_include_performance_privacy_and_diagnostics_controls() {
+        let look = goat_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.refresh_capabilities();
+
+        let gen = render_page(&st, Page::General);
+        assert!(gen.spots.iter().any(|s| s.label == "Eco" && s.detail == "Performance profile"));
+        assert!(gen.spots.iter().any(|s| s.label == "Presentation" && s.detail == "Performance profile"));
+        assert!(gen.spots.iter().any(|s| s.label == "Adapt automatically"));
+
+        let priv_out = render_page(&st, Page::Privacy);
+        assert!(priv_out.spots.iter().any(|s| s.label == "Remember what I copy"));
+        assert!(priv_out.spots.iter().any(|s| matches!(s.act, Act::PauseClipboard)));
+        assert!(priv_out.spots.iter().any(|s| matches!(s.act, Act::ArmPurgeLegacyClipboard(true))));
+        assert!(priv_out.spots.iter().any(|s| s.label == "Record screen time"));
+        assert!(priv_out.spots.iter().any(|s| matches!(s.act, Act::ArmClearScreenTime(true))));
+        assert!(priv_out.spots.iter().any(|s| matches!(s.act, Act::ArmClearCache(true))));
+
+        let diag = render_page(&st, Page::Diagnostics);
+        assert!(diag.spots.iter().any(|s| matches!(s.act, Act::CopyDiagnostics)));
+        assert!(diag.spots.iter().any(|s| s.role == Role::Diagnostic && s.label == "Runtime mode"));
+        assert!(diag.spots.iter().any(|s| s.role == Role::Badge));
+    }
 }

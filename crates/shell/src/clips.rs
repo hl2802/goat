@@ -15,12 +15,20 @@ use goat_core::config::Island;
 use goat_core::edit::TextBox;
 use goat_core::i18n::tr;
 use goat_core::rect;
-use goat_core::stash::{is_shot, Picture, Sort, StashKind};
+use goat_core::stash::{audit_legacy_stash_in, is_shot, ClipboardSync, LegacyStashAudit, Picture, Sort, StashKind};
 use goat_platform::image::Pixels;
 use goat_platform::{apps, clipboard, keys, util, wins};
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+static CLIP_SYNC: OnceLock<Arc<ClipboardSync>> = OnceLock::new();
+
+/// Shared thread-safe clipboard policy controller for Shell, worker threads, and Island.
+pub fn clipboard_sync() -> &'static Arc<ClipboardSync> {
+    CLIP_SYNC.get_or_init(|| ClipboardSync::shared(true))
+}
 
 /// On its way to where the user was writing.
 pub struct Pasting {
@@ -61,8 +69,44 @@ const SNIPPING: &str = "Microsoft.ScreenSketch_";
 const LARGE: usize = 12;
 
 impl App {
-    /// Something was copied somewhere.
-    pub fn copied(&mut self, c: Copied) {
+    /// Synchronizes the shared `ClipboardSync` controller with Shell config and restriction state.
+    pub fn sync_clipboard_policy(&mut self) {
+        let sync = clipboard_sync();
+        sync.seed_from_shell(self.st.cfg.feeds.clipboard, self.run.restricted());
+        if !sync.can_capture() {
+            self.cancel_pending_clipboard();
+        }
+    }
+
+    /// Cancels in-flight clipboard paste/flight timers when capture is paused or disabled.
+    pub fn cancel_pending_clipboard(&mut self) {
+        self.pasting = None;
+        self.cancel(Tick::Paste);
+        self.stop_flight();
+        self.drop_shot();
+    }
+
+    /// Audits the stash for legacy unpinned codes and uncontained image paths.
+    pub fn audit_stash(&mut self) -> LegacyStashAudit {
+        let audit = audit_legacy_stash_in(&mut self.st.stash, Some(&file("stash")));
+        if audit.changed() {
+            self.unsaved.stash = true;
+            self.after(Tick::Save, 500);
+            self.dirty |= topic::LISTS;
+        }
+        audit
+    }
+
+    /// Commits a captured clipboard item only if `ClipboardSync` is active and `revision` (if provided)
+    /// matches the current policy revision (dropping stale queued captures).
+    pub fn copied_with_revision(&mut self, c: Copied, revision: Option<u64>) {
+        let sync = clipboard_sync();
+        if !sync.can_capture() {
+            return;
+        }
+        if revision.is_some_and(|rev| !sync.is_current(rev)) {
+            return;
+        }
         // A code that was just offered is already there.
         if let (StashKind::Text(t), Some(code)) = (&c.kind, &self.st.code) {
             if *t == code.digits {
@@ -236,8 +280,9 @@ impl App {
             StashKind::Files(f) => Some(f.iter().filter(|f| std::path::Path::new(f).exists()).cloned().collect::<Vec<_>>()).filter(|f| !f.is_empty()).map(clipboard::Clip::Files),
             StashKind::Image(p) => std::fs::read(p).ok().map(clipboard::Clip::Png),
         };
+        let private = matches!(k, StashKind::Code { .. });
         match clip {
-            Some(c) => clipboard::write(self.link_host(), &c),
+            Some(c) => clipboard::write_with_privacy(self.link_host(), &c, private),
             None => {
                 self.say(tr("It is no longer there"), tr("The file was moved or deleted"));
                 false

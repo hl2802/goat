@@ -47,6 +47,45 @@ struct Node {
     text: Option<String>,
     secret: bool,
     hidden: bool,
+    enabled: bool,
+    status: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RoleMeta {
+    pub control_type: UIA_CONTROLTYPE_ID,
+    pub focusable: bool,
+    pub enabled: bool,
+    pub read_only: bool,
+}
+
+pub(crate) fn role_meta(role: Option<Role>, enabled: bool) -> RoleMeta {
+    let control_type = match role {
+        None => UIA_GroupControlTypeId,
+        Some(Role::Button) => UIA_ButtonControlTypeId,
+        Some(Role::Toggle(_)) => UIA_CheckBoxControlTypeId,
+        Some(Role::Radio(_)) => UIA_RadioButtonControlTypeId,
+        Some(Role::Slider) => UIA_SliderControlTypeId,
+        Some(Role::Field) => UIA_EditControlTypeId,
+        Some(Role::Badge) => UIA_TextControlTypeId,
+        Some(Role::Diagnostic) => UIA_DataItemControlTypeId,
+    };
+    let read_only = !enabled || matches!(role, Some(Role::Badge | Role::Diagnostic));
+    let focusable = match role {
+        None | Some(Role::Diagnostic) => false,
+        Some(Role::Badge) => enabled,
+        Some(_) => enabled,
+    };
+    RoleMeta { control_type, focusable, enabled, read_only }
+}
+
+fn spot_status(spot: &crate::ui::Spot) -> String {
+    match (&spot.error, &spot.state_text) {
+        (Some(err), Some(st)) if !err.is_empty() && !st.is_empty() => format!("{err}; {st}"),
+        (Some(err), _) if !err.is_empty() => err.clone(),
+        (_, Some(st)) => st.clone(),
+        _ => String::new(),
+    }
 }
 
 #[derive(Default)]
@@ -110,7 +149,19 @@ pub fn publish(a: &App) {
             let Some(f) = s.surface(slot).filter(|_| !matches!(slot, Slot::Bar(i) if !s.side.shows(i))) else { continue };
             let group = surface_no(slot) << 20 | GROUP;
             let px = |r: Rect| crate::surface::px(r, s.scale);
-            let node = Node { id: group, parent: 0, name: crate::views::title(&a.st, &f.what), role: None, r: px(f.rect), value: 0.0, text: None, secret: false, hidden: false };
+            let node = Node {
+                id: group,
+                parent: 0,
+                name: crate::views::title(&a.st, &f.what),
+                role: None,
+                r: px(f.rect),
+                value: 0.0,
+                text: None,
+                secret: false,
+                hidden: false,
+                enabled: true,
+                status: String::new(),
+            };
             out.nodes.push(node.clone());
             for p in f.page.order() {
                 let (Some(spot), Some(r)) = (f.page.spot(p), f.page.place(p)) else { continue };
@@ -133,6 +184,8 @@ pub fn publish(a: &App) {
                     text: field.map(|x| if x == Field::WifiPassword { String::new() } else { a.st.draft(x).to_string() }),
                     secret: field == Some(Field::WifiPassword),
                     hidden,
+                    enabled: spot.enabled,
+                    status: spot_status(spot),
                 });
             }
         }
@@ -297,7 +350,10 @@ impl Item {
         Item { win: self.win, id: self.id }
     }
     fn press(&self) -> Result<()> {
-        self.get(|_| ())?;
+        let enabled = self.get(|n| n.enabled)?;
+        if !enabled {
+            return Err(Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTENABLED as i32)));
+        }
         ask(self.win, self.id, Ask::Press);
         Ok(())
     }
@@ -307,38 +363,34 @@ impl IRawElementProviderSimple_Impl for Item_Impl {
         Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
     }
     fn GetPatternProvider(&self, p: UIA_PATTERN_ID) -> Result<IUnknown> {
-        let role = self.get(|n| n.role)?;
+        let (role, enabled) = self.get(|n| (n.role, n.enabled))?;
         match (p, role) {
             (UIA_InvokePatternId, Some(Role::Button | Role::Radio(_))) => IInvokeProvider::from(self.again()).cast(),
+            (UIA_InvokePatternId, Some(Role::Badge)) if enabled => IInvokeProvider::from(self.again()).cast(),
             (UIA_TogglePatternId, Some(Role::Toggle(_))) => IToggleProvider::from(self.again()).cast(),
             (UIA_SelectionItemPatternId, Some(Role::Radio(_))) => ISelectionItemProvider::from(self.again()).cast(),
             (UIA_RangeValuePatternId, Some(Role::Slider)) => IRangeValueProvider::from(self.again()).cast(),
-            (UIA_ValuePatternId, Some(Role::Field)) => IValueProvider::from(self.again()).cast(),
+            (UIA_ValuePatternId, Some(Role::Field | Role::Badge | Role::Diagnostic)) => IValueProvider::from(self.again()).cast(),
             _ => nothing(),
         }
     }
     fn GetPropertyValue(&self, p: UIA_PROPERTY_ID) -> Result<VARIANT> {
         let focus = snap(self.win).focus == self.id;
-        self.get(|n| match p {
-            UIA_NamePropertyId => VARIANT::from(n.name.as_str()),
-            UIA_ControlTypePropertyId => VARIANT::from(
-                match n.role {
-                    None => UIA_GroupControlTypeId,
-                    Some(Role::Button) => UIA_ButtonControlTypeId,
-                    Some(Role::Toggle(_)) => UIA_CheckBoxControlTypeId,
-                    Some(Role::Radio(_)) => UIA_RadioButtonControlTypeId,
-                    Some(Role::Slider) => UIA_SliderControlTypeId,
-                    Some(Role::Field) => UIA_EditControlTypeId,
-                }
-                .0,
-            ),
-            UIA_IsKeyboardFocusablePropertyId => VARIANT::from(n.role.is_some()),
-            UIA_HasKeyboardFocusPropertyId => VARIANT::from(focus),
-            UIA_IsEnabledPropertyId | UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => VARIANT::from(true),
-            UIA_IsOffscreenPropertyId => VARIANT::from(n.hidden),
-            UIA_IsPasswordPropertyId => VARIANT::from(n.secret),
-            UIA_AutomationIdPropertyId => VARIANT::from(format!("{:x}", n.id).as_str()),
-            _ => VARIANT::default(),
+        self.get(|n| {
+            let meta = role_meta(n.role, n.enabled);
+            match p {
+                UIA_NamePropertyId => VARIANT::from(n.name.as_str()),
+                UIA_ControlTypePropertyId => VARIANT::from(meta.control_type.0),
+                UIA_IsKeyboardFocusablePropertyId => VARIANT::from(meta.focusable),
+                UIA_HasKeyboardFocusPropertyId => VARIANT::from(focus && meta.focusable),
+                UIA_IsEnabledPropertyId => VARIANT::from(meta.enabled),
+                UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => VARIANT::from(true),
+                UIA_IsOffscreenPropertyId => VARIANT::from(n.hidden),
+                UIA_IsPasswordPropertyId => VARIANT::from(n.secret),
+                UIA_ItemStatusPropertyId => VARIANT::from(n.status.as_str()),
+                UIA_AutomationIdPropertyId => VARIANT::from(format!("{:x}", n.id).as_str()),
+                _ => VARIANT::default(),
+            }
         })
     }
     fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
@@ -420,6 +472,9 @@ impl ISelectionItemProvider_Impl for Item_Impl {
 }
 impl IRangeValueProvider_Impl for Item_Impl {
     fn SetValue(&self, v: f64) -> Result<()> {
+        if !self.get(|n| n.enabled)? {
+            return Err(Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTENABLED as i32)));
+        }
         ask(self.win, self.id, Ask::Value((v / 100.0).clamp(0.0, 1.0) as f32));
         Ok(())
     }
@@ -427,7 +482,7 @@ impl IRangeValueProvider_Impl for Item_Impl {
         self.get(|n| (n.value as f64 * 100.0).round())
     }
     fn IsReadOnly(&self) -> Result<BOOL> {
-        Ok(false.into())
+        self.get(|n| BOOL::from(!n.enabled))
     }
     fn Maximum(&self) -> Result<f64> {
         Ok(100.0)
@@ -444,14 +499,21 @@ impl IRangeValueProvider_Impl for Item_Impl {
 }
 impl IValueProvider_Impl for Item_Impl {
     fn SetValue(&self, v: &PCWSTR) -> Result<()> {
+        let (role, enabled) = self.get(|n| (n.role, n.enabled))?;
+        if !enabled || role != Some(Role::Field) {
+            return Err(Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTENABLED as i32)));
+        }
         ask(self.win, self.id, Ask::Text(unsafe { v.to_string()? }));
         Ok(())
     }
     fn Value(&self) -> Result<BSTR> {
-        self.get(|n| BSTR::from(n.text.as_deref().unwrap_or_default()))
+        self.get(|n| match n.role {
+            Some(Role::Badge | Role::Diagnostic) => BSTR::from(n.status.as_str()),
+            _ => BSTR::from(n.text.as_deref().unwrap_or_default()),
+        })
     }
     fn IsReadOnly(&self) -> Result<BOOL> {
-        Ok(false.into())
+        self.get(|n| BOOL::from(role_meta(n.role, n.enabled).read_only))
     }
 }
 
@@ -467,5 +529,53 @@ mod tests {
             }
         }
         assert_eq!(decode(0), None);
+    }
+
+    #[test]
+    fn role_meta_maps_new_controls_and_disabled_states() {
+        let slider = role_meta(Some(Role::Slider), true);
+        assert_eq!(slider.control_type, UIA_SliderControlTypeId);
+        assert!(slider.focusable && slider.enabled && !slider.read_only);
+
+        let badge = role_meta(Some(Role::Badge), false);
+        assert_eq!(badge.control_type, UIA_TextControlTypeId);
+        assert!(!badge.focusable && !badge.enabled && badge.read_only);
+
+        let fallback_badge = role_meta(Some(Role::Badge), true);
+        assert!(fallback_badge.focusable && fallback_badge.enabled && fallback_badge.read_only);
+
+        let diag = role_meta(Some(Role::Diagnostic), true);
+        assert_eq!(diag.control_type, UIA_DataItemControlTypeId);
+        assert!(!diag.focusable && diag.enabled && diag.read_only);
+
+        let disabled_btn = role_meta(Some(Role::Button), false);
+        assert_eq!(disabled_btn.control_type, UIA_ButtonControlTypeId);
+        assert!(!disabled_btn.focusable && !disabled_btn.enabled && disabled_btn.read_only);
+    }
+
+    #[test]
+    fn spot_status_combines_error_and_state_text() {
+        let mut s = crate::ui::Spot {
+            r: Rect::default(),
+            act: Act::None,
+            alt: Act::None,
+            label: "Night light".into(),
+            detail: String::new(),
+            role: Role::Badge,
+            glow: None,
+            value: 0.0,
+            tip: None,
+            drag: None,
+            take: None,
+            pic: None,
+            enabled: false,
+            error: Some("Restricted".into()),
+            state_text: Some("ms-settings:nightlight".into()),
+        };
+        assert_eq!(spot_status(&s), "Restricted; ms-settings:nightlight");
+        s.error = None;
+        assert_eq!(spot_status(&s), "ms-settings:nightlight");
+        s.state_text = None;
+        assert_eq!(spot_status(&s), "");
     }
 }

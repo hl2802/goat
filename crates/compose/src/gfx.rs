@@ -63,6 +63,9 @@ impl Gfx {
     pub fn drawing_device(&self) -> ID3D11Device {
         self.d3d.borrow().clone()
     }
+    pub fn d3d_clone(&self) -> ID3D11Device {
+        self.d3d.borrow().clone()
+    }
     pub fn generation(&self) -> u64 {
         self.generation.get()
     }
@@ -183,9 +186,59 @@ impl Layer {
     }
     /// The device was replaced since this was painted.
     pub fn stale(&self) -> bool {
-        self.painted.get() != self.gfx.generation()
+        is_stale(self.painted.get(), self.gfx.generation())
     }
     pub fn brush(&self) -> &CompositionSurfaceBrush {
         &self.brush
+    }
+}
+
+/// Pure generation comparison used by `Layer::stale()`.
+#[inline]
+pub fn is_stale(painted_generation: u64, current_generation: u64) -> bool {
+    painted_generation != current_generation
+}
+
+/// Pure generation counter matching `Gfx::generation()` and `Layer::stale()`.
+#[cfg(test)]
+struct GenerationClock {
+    current: Cell<u64>,
+}
+
+#[cfg(test)]
+impl GenerationClock {
+    fn new() -> Self {
+        Self { current: Cell::new(1) }
+    }
+    fn generation(&self) -> u64 {
+        self.current.get()
+    }
+    fn bump(&self) -> u64 {
+        let next = self.current.get().saturating_add(1);
+        self.current.set(next);
+        next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generation_bump_marks_painted_layers_stale_until_repainted() {
+        let clock = GenerationClock::new();
+        assert_eq!(clock.generation(), 1);
+        let unpainted = 0u64;
+        assert!(is_stale(unpainted, clock.generation()));
+
+        let painted = clock.generation();
+        assert!(!is_stale(painted, clock.generation()));
+
+        let next = clock.bump();
+        assert_eq!(next, 2);
+        assert!(is_stale(painted, clock.generation()));
+
+        let repainted = clock.generation();
+        assert!(!is_stale(repainted, clock.generation()));
     }
 }

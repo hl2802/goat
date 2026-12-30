@@ -3,21 +3,28 @@ use goat_core::agents::Agent;
 use goat_core::color::Color;
 use goat_core::date::{self, Date};
 use goat_core::feeds::{self, Town, Weather};
+use goat_core::hubs::{MediaSnapshot as HubMediaSnapshot, NotifySnapshot, ServiceHubs, SubscriberHub};
 use goat_core::i18n::tr;
 use goat_core::ics::{self, Event};
 use goat_core::removal::Remove;
 use goat_core::stash::{is_shot, Picture, StashKind};
 use goat_core::usage::{self, Plan};
+use goat_island::{
+    AudioProvider, IslandProviders, MediaProvider, MediaSnapshot as IslandMediaSnapshot, MetricsProvider, MusicAction,
+    NotifItem, NotifProvider, SharedMetricsSnapshot,
+};
 use goat_platform as os;
 use goat_platform::image::Pixels;
 use goat_platform::util::{data_dir, hwnd, thread, to_local};
 use goat_platform::Post;
+use std::any::Any;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// Everything that arrives from other threads.
@@ -130,9 +137,22 @@ pub struct Copied {
     pub small: Option<Pixels>,
 }
 
-/// Reads what was copied, when told that something was. Programs may take their time to hand it over,
-/// and a big picture takes a while to save.
-pub fn clips(link: &Link) -> Sender<()> {
+/// Pure capture gate: never reads when disabled, and discards captures whose
+/// sync revision changed (paused/disabled) while reading the clipboard.
+pub fn capture_if_active<T>(enabled: &impl Fn() -> bool, revision: &impl Fn() -> u64, read: impl FnOnce() -> Option<T>) -> Option<T> {
+    if !enabled() {
+        return None;
+    }
+    let rev = revision();
+    let captured = read()?;
+    if !enabled() || revision() != rev {
+        return None;
+    }
+    Some(captured)
+}
+
+/// Clipboard worker gated by shared `ClipboardSync` `enabled` and `revision` closures.
+pub fn clips_gated(link: &Link, enabled: impl Fn() -> bool + Send + 'static, revision: impl Fn() -> u64 + Send + 'static) -> Sender<()> {
     let (tx, rx) = channel::<()>();
     let link = link.clone();
     thread("clipboard", move || {
@@ -140,18 +160,23 @@ pub fn clips(link: &Link) -> Sender<()> {
         while rx.recv().is_ok() {
             // Of several in a row only the last is still there.
             while rx.try_recv().is_ok() {}
+            if !enabled() {
+                continue;
+            }
             // What we copied ourselves is already where it belongs.
             if os::clipboard::owner() == link.host {
                 continue;
             }
-            // Asked first: the program may be gone once its picture has been read.
-            let from = os::clipboard::owner_program().unwrap_or_default();
-            let plain = |kind| Some(Copied { kind, picture: None, small: None });
-            let c = os::clipboard::read_changed(0, &mut sequence).and_then(|c| match c {
-                os::clipboard::Clip::Text(t) => plain(StashKind::Text(t)),
-                os::clipboard::Clip::Files(f) => plain(StashKind::Files(f)),
-                os::clipboard::Clip::Image(p) => keep_picture(&p, None, &from),
-                os::clipboard::Clip::Png(b) => keep_picture(&os::image::decode(&b, 0).ok()?, Some(&b), &from),
+            let c = capture_if_active(&enabled, &revision, || {
+                // Asked first: the program may be gone once its picture has been read.
+                let from = os::clipboard::owner_program().unwrap_or_default();
+                let plain = |kind| Some(Copied { kind, picture: None, small: None });
+                os::clipboard::read_changed(0, &mut sequence).and_then(|c| match c {
+                    os::clipboard::Clip::Text(t) => plain(StashKind::Text(t)),
+                    os::clipboard::Clip::Files(f) => plain(StashKind::Files(f)),
+                    os::clipboard::Clip::Image(p) => keep_picture(&p, None, &from),
+                    os::clipboard::Clip::Png(b) => keep_picture(&os::image::decode(&b, 0).ok()?, Some(&b), &from),
+                })
             });
             if let Some(c) = c {
                 link.send(Msg::Copied(c));
@@ -194,35 +219,346 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str) -> Option<Copied> {
     })
 }
 
-#[derive(Clone, Copy)]
-pub struct StatsAsk {
-    pub disks: bool,
-    pub disk_activity: bool,
-    pub top: Option<bool>,
+pub use os::stats::StatsAsk;
+
+/// Thread-safe handle wrapper for hub-backed background workers so senders can
+/// dispatch commands without holding any lock across I/O or shutdown joins.
+pub struct HubPort<H> {
+    handle: Arc<Mutex<Option<H>>>,
 }
 
-/// Measures the computer when asked: `Some(true)` also lists what takes the most memory, `Some(false)` processor.
-pub fn stats(link: &Link) -> Sender<StatsAsk> {
-    let (tx, rx) = channel::<StatsAsk>();
-    let link = link.clone();
-    thread("stats", move || {
-        let mut s = os::stats::Sampler::default();
-        while let Ok(mut ask) = rx.recv() {
-            while let Ok(next) = rx.try_recv() {
-                ask = next;
+impl<H> Clone for HubPort<H> {
+    fn clone(&self) -> Self {
+        Self { handle: Arc::clone(&self.handle) }
+    }
+}
+
+impl<H> HubPort<H> {
+    pub fn new(handle: H) -> Self {
+        Self { handle: Arc::new(Mutex::new(Some(handle))) }
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&H) -> R) -> Option<R> {
+        let guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(f)
+    }
+
+    pub fn take(&self) -> Option<H> {
+        self.handle.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+impl HubPort<os::audio::AudioHubHandle> {
+    pub fn send(&self, cmd: os::audio::Cmd) -> bool {
+        self.with(|h| h.send(cmd)).unwrap_or(false)
+    }
+}
+
+impl HubPort<os::media::MediaHubHandle> {
+    pub fn send(&self, cmd: os::media::Cmd) -> bool {
+        self.with(|h| h.send(cmd)).unwrap_or(false)
+    }
+}
+
+impl HubPort<os::net::NetHubHandle> {
+    pub fn send(&self, cmd: os::net::Cmd) -> bool {
+        self.with(|h| h.send(cmd)).unwrap_or(false)
+    }
+}
+
+impl HubPort<os::notify::NotifyHubHandle> {
+    pub fn send(&self, cmd: os::notify::Cmd) -> bool {
+        self.with(|h| h.send(cmd)).unwrap_or(false)
+    }
+}
+
+impl HubPort<os::stats::StatsHubHandle> {
+    pub fn send(&self, ask: StatsAsk) -> bool {
+        self.with(|h| h.request(ask)).unwrap_or(false)
+    }
+}
+
+pub fn notify_hub(hubs: &ServiceHubs, link: &Link) -> HubPort<os::notify::NotifyHubHandle> {
+    HubPort::new(os::notify::start_with_hub((*hubs.notify).clone(), Some(link.post(Msg::Notes))))
+}
+
+pub fn media_hub(hubs: &ServiceHubs, link: &Link) -> HubPort<os::media::MediaHubHandle> {
+    HubPort::new(os::media::start_with_hub((*hubs.media).clone(), Some(link.post(Msg::Track)), Some(link.post(Msg::Players))))
+}
+
+pub fn audio_hub(hubs: &ServiceHubs, link: &Link) -> HubPort<os::audio::AudioHubHandle> {
+    HubPort::new(os::audio::start_with_hub((*hubs.audio).clone(), Some(link.post(Msg::Sound))))
+}
+
+pub fn listen_hub(hubs: &ServiceHubs, link: &Link, app: String) -> os::audio::AudioLevelsHandle {
+    os::audio::listen_with_hub(app, (*hubs.audio).clone(), Some(link.post(Msg::Levels)))
+}
+
+pub fn net_hub(hubs: &ServiceHubs, link: &Link) -> HubPort<os::net::NetHubHandle> {
+    HubPort::new(os::net::start_with_hub((*hubs.power_net).clone(), Some(link.post(Msg::Net))))
+}
+
+pub fn stats_hub(hubs: &ServiceHubs, link: &Link) -> HubPort<os::stats::StatsHubHandle> {
+    HubPort::new(os::stats::start_with_hub((*hubs.metrics).clone(), Duration::from_millis(1000), Some(link.post(|(s, p)| Msg::Stats(s, p)))))
+}
+
+struct HubListenerToken<T: Clone + Send + Sync + 'static> {
+    hub: Arc<SubscriberHub<T>>,
+    id: u64,
+}
+
+impl<T: Clone + Send + Sync + 'static> Drop for HubListenerToken<T> {
+    fn drop(&mut self) {
+        self.hub.remove_listener(self.id);
+    }
+}
+
+fn map_notif_items(snap: &NotifySnapshot) -> Vec<NotifItem> {
+    snap.items
+        .iter()
+        .map(|n| NotifItem {
+            id: n.id,
+            aumid: n.aumid.clone(),
+            app: n.app.clone(),
+            title: n.title.clone(),
+            body: n.body.clone(),
+            at_ms: n.at_unix_ms,
+        })
+        .collect()
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn map_media_snapshot(src: &HubMediaSnapshot, unix_now_ms: u64, tick_now_ms: u64) -> Option<IslandMediaSnapshot> {
+    if src.title.is_empty() && src.app_id.is_empty() && !src.playing {
+        return None;
+    }
+    let age_ms = if src.updated_at_ms > 0 { unix_now_ms.saturating_sub(src.updated_at_ms) } else { 0 };
+    Some(IslandMediaSnapshot {
+        app_id: src.app_id.clone(),
+        title: src.title.clone(),
+        artist: src.artist.clone(),
+        album: src.album.clone(),
+        playing: src.playing,
+        position_ms: src.position_ms,
+        duration_ms: src.duration_ms,
+        updated_at_ms: tick_now_ms.saturating_sub(age_ms),
+        rate: src.rate,
+        art: src.art.clone(),
+        no_seek: !src.can_seek,
+        player: src.player_index,
+        players: src.sources,
+    })
+}
+
+fn map_metrics_snapshot(src: &goat_core::hubs::MetricsSnapshot) -> SharedMetricsSnapshot {
+    SharedMetricsSnapshot {
+        cpu_pct: src.cpu_pct,
+        mem_used_bytes: src.ram_used_bytes,
+        mem_total_bytes: src.ram_total_bytes,
+        gpu_pct: src.gpu_pct,
+        gpu_temp_c: src.gpu_temp_c,
+        npu_pct: src.npu_pct,
+        disk_bps: src.disk_bps,
+        net_bps: (src.net_rx_bps + src.net_tx_bps).max(0.0) as u64,
+    }
+}
+
+#[allow(non_snake_case)]
+mod quiet_hours {
+    use windows::core::*;
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+
+    const CLSID_QUIET_HOURS_SETTINGS: GUID = GUID::from_u128(0xf53321fa_34f8_4b7f_b9a3_361877cb94cf);
+
+    #[interface("6bff4732-81ec-4ffb-ae67-b6c1bc29631f")]
+    unsafe trait IQuietHoursSettings: IUnknown {
+        fn get_UserSelectedProfile(&self, profile: *mut PWSTR) -> HRESULT;
+        fn put_UserSelectedProfile(&self, profile: PCWSTR) -> HRESULT;
+    }
+
+    struct ComInit(bool);
+    impl Drop for ComInit {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
             }
-            let now = s.sample(ask.disks, ask.disk_activity);
-            let list = match ask.top {
-                Some(m) => Some(s.top(6, m)),
-                None => {
-                    s.clear_top();
-                    None
-                }
-            };
-            link.send(Msg::Stats(now, list));
         }
-    });
-    tx
+    }
+
+    pub fn set(on: bool) -> Result<()> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let _com = ComInit(hr.is_ok());
+        if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+            return Err(hr.into());
+        }
+        let profile = if on { w!("Microsoft.QuietHoursProfile.PriorityOnly") } else { w!("Microsoft.QuietHoursProfile.Unrestricted") };
+        unsafe {
+            let settings: IQuietHoursSettings = CoCreateInstance(&CLSID_QUIET_HOURS_SETTINGS, None, CLSCTX_LOCAL_SERVER)?;
+            settings.put_UserSelectedProfile(profile).ok()
+        }
+    }
+}
+
+struct ShellNotifProvider {
+    hubs: Arc<ServiceHubs>,
+    port: HubPort<os::notify::NotifyHubHandle>,
+}
+
+impl NotifProvider for ShellNotifProvider {
+    fn subscribe(&self) -> Box<dyn Any + Send + Sync> {
+        Box::new(self.hubs.notify.subscribe())
+    }
+
+    fn on_update(&self, cb: Arc<dyn Fn(Vec<NotifItem>) + Send + Sync>) -> Option<Box<dyn Any + Send + Sync>> {
+        let id = self.hubs.notify.on_update(Arc::new(move |snap, _| cb(map_notif_items(snap))))?;
+        Some(Box::new(HubListenerToken { hub: Arc::clone(&self.hubs.notify), id }))
+    }
+
+    fn access_granted(&self) -> Option<bool> {
+        self.hubs.notify.snapshot().and_then(|s| s.access_granted)
+    }
+
+    fn snapshot(&self) -> Option<Vec<NotifItem>> {
+        self.hubs.notify.snapshot().map(|s| map_notif_items(&s))
+    }
+
+    fn dismiss(&self, id: u32) {
+        let _ = self.port.send(os::notify::Cmd::Remove(id));
+    }
+
+    fn dismiss_all(&self, ids: Vec<u32>) {
+        if !ids.is_empty() || self.hubs.notify.snapshot().is_some_and(|s| !s.items.is_empty()) {
+            let _ = self.port.send(os::notify::Cmd::Clear);
+        }
+    }
+
+    fn set_dnd(&self, on: bool) {
+        thread("dnd-toggle", move || {
+            let _ = quiet_hours::set(on);
+        });
+    }
+}
+
+struct ShellMediaProvider {
+    hubs: Arc<ServiceHubs>,
+    port: HubPort<os::media::MediaHubHandle>,
+}
+
+impl MediaProvider for ShellMediaProvider {
+    fn subscribe(&self) -> Box<dyn Any + Send + Sync> {
+        Box::new(self.hubs.media.subscribe())
+    }
+
+    fn on_update(&self, cb: Arc<dyn Fn(Option<IslandMediaSnapshot>) + Send + Sync>) -> Option<Box<dyn Any + Send + Sync>> {
+        let id = self.hubs.media.on_update(Arc::new(move |snap, _| {
+            let tick = unsafe { GetTickCount64() };
+            cb(map_media_snapshot(snap, now_unix_ms(), tick));
+        }))?;
+        Some(Box::new(HubListenerToken { hub: Arc::clone(&self.hubs.media), id }))
+    }
+
+    fn snapshot(&self) -> Option<IslandMediaSnapshot> {
+        let tick = unsafe { GetTickCount64() };
+        self.hubs.media.snapshot().and_then(|s| map_media_snapshot(&s, now_unix_ms(), tick))
+    }
+
+    fn act(&self, action: MusicAction) {
+        let cmd = match action {
+            MusicAction::PlayPause => os::media::Cmd::Toggle,
+            MusicAction::Next => os::media::Cmd::Next,
+            MusicAction::Prev => os::media::Cmd::Prev,
+            MusicAction::Switch => os::media::Cmd::Other,
+            MusicAction::Seek(frac) => {
+                let dur_ms = self.hubs.media.snapshot().map_or(0, |s| s.duration_ms);
+                os::media::Cmd::Seek(f64::from(frac.clamp(0.0, 1.0)) * (dur_ms as f64 / 1000.0))
+            }
+        };
+        let _ = self.port.send(cmd);
+    }
+
+    fn set_player(&self, _player: &str) {}
+}
+
+struct ShellAudioProvider {
+    hubs: Arc<ServiceHubs>,
+    port: HubPort<os::audio::AudioHubHandle>,
+}
+
+impl AudioProvider for ShellAudioProvider {
+    fn subscribe(&self) -> Box<dyn Any + Send + Sync> {
+        Box::new(self.hubs.audio.subscribe())
+    }
+
+    fn master_volume(&self) -> Option<(f32, bool)> {
+        self.hubs.audio.snapshot().map(|s| (s.master_volume, s.master_muted))
+    }
+
+    fn set_master_volume(&self, level: f32) -> Result<(), String> {
+        if self.port.send(os::audio::Cmd::Volume(level.clamp(0.0, 1.0))) {
+            Ok(())
+        } else {
+            Err("audio service unavailable".into())
+        }
+    }
+
+    fn set_master_mute(&self, muted: bool) -> Result<(), String> {
+        if self.hubs.audio.snapshot().is_some_and(|s| s.master_muted == muted) {
+            return Ok(());
+        }
+        if self.port.send(os::audio::Cmd::ToggleMute) {
+            Ok(())
+        } else {
+            Err("audio service unavailable".into())
+        }
+    }
+
+    fn set_app_volume(&self, exe: &str, level: f32) -> Result<(), String> {
+        if self.port.send(os::audio::Cmd::Session(exe.to_string(), level.clamp(0.0, 1.0))) {
+            Ok(())
+        } else {
+            Err("audio service unavailable".into())
+        }
+    }
+
+    fn set_app_mute(&self, exe: &str, muted: bool) -> Result<(), String> {
+        if self.port.send(os::audio::Cmd::SessionMute(exe.to_string(), muted)) {
+            Ok(())
+        } else {
+            Err("audio service unavailable".into())
+        }
+    }
+}
+
+struct ShellMetricsProvider {
+    hubs: Arc<ServiceHubs>,
+}
+
+impl MetricsProvider for ShellMetricsProvider {
+    fn subscribe(&self) -> Box<dyn Any + Send + Sync> {
+        Box::new(self.hubs.metrics.subscribe())
+    }
+
+    fn snapshot(&self) -> Option<SharedMetricsSnapshot> {
+        self.hubs.metrics.snapshot().map(|s| map_metrics_snapshot(&s))
+    }
+}
+
+pub fn island_providers(
+    hubs: &Arc<ServiceHubs>,
+    notes: &HubPort<os::notify::NotifyHubHandle>,
+    media: &HubPort<os::media::MediaHubHandle>,
+    audio: &HubPort<os::audio::AudioHubHandle>,
+) -> IslandProviders {
+    IslandProviders {
+        notif: Some(Arc::new(ShellNotifProvider { hubs: Arc::clone(hubs), port: notes.clone() })),
+        media: Some(Arc::new(ShellMediaProvider { hubs: Arc::clone(hubs), port: media.clone() })),
+        audio: Some(Arc::new(ShellAudioProvider { hubs: Arc::clone(hubs), port: audio.clone() })),
+        metrics: Some(Arc::new(ShellMetricsProvider { hubs: Arc::clone(hubs) })),
+    }
 }
 
 static APPS: AtomicU64 = AtomicU64::new(0);
@@ -404,64 +740,123 @@ pub fn agents(link: &Link) {
         link.send(Msg::Agents(rows.map(|r| goat_core::agents::agents(&r))));
     });
 }
+/// Collects AI usage limits strictly gated on opt-in flags (`cfg.t3`, `cfg.claude`, `cfg.codex`)
+/// so disabled providers never touch disk or external caches.
+fn collect_limits_with(
+    cfg: &goat_core::config::Ai,
+    read_claude_cli: impl FnOnce() -> Option<Plan>,
+    read_claude_app: impl FnOnce() -> (bool, Option<Plan>),
+    read_codex: impl FnOnce() -> (Option<i64>, Option<Plan>),
+    read_t3: impl FnOnce() -> Option<Vec<Plan>>,
+    mut read_source: impl FnMut(&str) -> Vec<Plan>,
+) -> (Vec<Plan>, Found) {
+    let mut all = vec![];
+    let claude = if cfg.claude {
+        all.extend(read_claude_cli());
+        let (found_app, app_plan) = read_claude_app();
+        all.extend(app_plan);
+        found_app
+    } else {
+        false
+    };
+    let codex_since = if cfg.codex {
+        let (since, plan) = read_codex();
+        all.extend(plan);
+        since
+    } else {
+        None
+    };
+    let t3_count = if cfg.t3 {
+        read_t3().map(|mut t3| {
+            // It reads all accounts together, so one that stayed behind was removed there.
+            let newest = t3.iter().map(|p| p.seen).max().unwrap_or(0);
+            t3.retain(|p| p.seen > newest - 86400);
+            let n = t3.len();
+            all.extend(t3);
+            n
+        })
+    } else {
+        None
+    };
+    let mut found = Found { codex_since, t3: t3_count, claude, own: vec![] };
+    for s in &cfg.sources {
+        let own = read_source(s);
+        found.own.push(own.len());
+        all.extend(own);
+    }
+    all = usage::merge(all);
+    // Claude and Codex first, accounts of one service together.
+    let maker: Vec<String> = all.iter().map(|p| p.maker.clone()).collect();
+    all.sort_by_key(|p| match p.id.as_str() {
+        "claude" => 0,
+        "codex" => 1,
+        _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
+    });
+    (all, found)
+}
+
 /// Reads the limits the tools left on this computer, and whatever else the settings name.
 pub fn limits(link: &Link, cfg: &goat_core::config::Ai) {
     let (link, cfg) = (link.clone(), cfg.clone());
     thread("limits", move || {
-        let f = claude_file();
-        let app = claude_app_file();
-        let claude = app.is_some();
-        let mut all = vec![];
-        if cfg.claude {
-            all.extend(std::fs::read_to_string(&f).ok().and_then(|t| usage::claude(&t, age(&f)?)));
-            all.extend(app.and_then(claude_app));
-        }
         let home = cfg.codex.then(codex_home).flatten();
-        let codex_since = home.as_ref().and_then(|p| age(&p.join("auth.json")));
-        if let Some(home) = &home {
-            all.extend(codex(home.join("sessions"), codex_since));
-        }
-        let files = t3_files();
-        let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|f| usage::t3(&std::fs::read_to_string(f).ok()?)).collect();
-        // It reads all accounts together, so one that stayed behind was removed there.
-        let newest = t3.iter().map(|p| p.seen).max().unwrap_or(0);
-        t3.retain(|p| p.seen > newest - 86400);
-        let mut found = Found { codex_since, t3: files.map(|_| t3.len()), claude, own: vec![] };
-        if cfg.t3 {
-            all.extend(t3);
-        }
-        for s in &cfg.sources {
-            let own = match s.starts_with("https://") {
+        let (all, found) = collect_limits_with(
+            &cfg,
+            || {
+                let f = claude_file();
+                std::fs::read_to_string(&f).ok().and_then(|t| usage::claude(&t, age(&f)?))
+            },
+            || {
+                let app = claude_app_file();
+                (app.is_some(), app.and_then(claude_app))
+            },
+            || {
+                let codex_since = home.as_ref().and_then(|p| age(&p.join("auth.json")));
+                let plan = home.as_ref().and_then(|h| codex(h.join("sessions"), codex_since));
+                (codex_since, plan)
+            },
+            || {
+                let files = t3_files()?;
+                Some(files.iter().filter_map(|f| usage::t3(&std::fs::read_to_string(f).ok()?)).collect())
+            },
+            |s| match s.starts_with("https://") {
                 true => usage::own(&fetched(s), s, os::util::now()),
                 false => std::fs::read_to_string(s).map(|t| usage::own(&t, s, age(s.as_ref()).unwrap_or(0))).unwrap_or_default(),
-            };
-            found.own.push(own.len());
-            all.extend(own);
-        }
-        all = usage::merge(all);
-        // Claude and Codex first, accounts of one service together.
-        let maker: Vec<String> = all.iter().map(|p| p.maker.clone()).collect();
-        all.sort_by_key(|p| match p.id.as_str() {
-            "claude" => 0,
-            "codex" => 1,
-            _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
-        });
+            },
+        );
         // A slow custom source may have kept this worker alive across an account switch.
-        if home.as_ref().and_then(|p| age(&p.join("auth.json"))) == codex_since {
+        if home.as_ref().and_then(|p| age(&p.join("auth.json"))) == found.codex_since {
             link.send(Msg::Limits(all, found));
         }
     });
 }
-/// A page, asked for at most every five minutes.
+/// A page, asked for at most every five minutes, dropping the cache lock before any network I/O.
 fn fetched(url: &str) -> String {
     static KEPT: Mutex<Vec<(String, Instant, String)>> = Mutex::new(vec![]);
-    let mut kept = KEPT.lock().unwrap();
-    if let Some(k) = kept.iter().find(|k| k.0 == url && k.1.elapsed().as_secs() < 290) {
-        return k.2.clone();
+    fetched_with(&KEPT, url, 290, |u| os::web::get(u).unwrap_or_default())
+}
+
+fn fetched_with(
+    cache: &Mutex<Vec<(String, Instant, String)>>,
+    url: &str,
+    max_age_secs: u64,
+    fetch: impl FnOnce(&str) -> String,
+) -> String {
+    {
+        let kept = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = kept.iter().find(|k| k.0 == url && k.1.elapsed().as_secs() < max_age_secs) {
+            return k.2.clone();
+        }
     }
-    let text = os::web::get(url).unwrap_or_default();
-    kept.retain(|k| k.0 != url);
-    kept.push((url.into(), Instant::now(), text.clone()));
+    let text = fetch(url);
+    {
+        let mut kept = cache.lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|k| k.0 != url && k.1.elapsed().as_secs() < max_age_secs);
+        if kept.len() >= 32 {
+            kept.remove(0);
+        }
+        kept.push((url.into(), Instant::now(), text.clone()));
+    }
     text
 }
 type Dated = (std::time::SystemTime, PathBuf);
@@ -474,14 +869,22 @@ fn claude_app_file() -> Option<Dated> {
     files.filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f))).max_by_key(|f| f.0)
 }
 fn claude_app(f: Dated) -> Option<Plan> {
-    // It is written a few times an hour and looked at more often.
+    // It is written a few times an hour and looked at more often; never hold the mutex across disk I/O.
     static KEPT: Mutex<Option<(Dated, String)>> = Mutex::new(None);
-    let mut kept = KEPT.lock().unwrap();
-    if kept.as_ref().is_none_or(|k| k.0 != f) {
-        let text = std::fs::read_to_string(&f.1).ok()?;
-        *kept = Some((f, text));
-    }
-    usage::claude_app(&kept.as_ref()?.1, os::util::now())
+    let cached = {
+        let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        kept.as_ref().filter(|k| k.0 == f).map(|k| k.1.clone())
+    };
+    let text = match cached {
+        Some(t) => t,
+        None => {
+            let text = std::fs::read_to_string(&f.1).ok()?;
+            let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+            *kept = Some((f, text.clone()));
+            text
+        }
+    };
+    usage::claude_app(&text, os::util::now())
 }
 fn codex_home() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("USERPROFILE")?).join(".codex")))
@@ -536,4 +939,244 @@ pub fn choose_icon(link: &Link, id: String) {
             link.send(Msg::ChosenIcon(id, p));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn fetched_drops_cache_lock_before_io_and_caches_responses() {
+        let cache = Mutex::new(vec![]);
+        let calls = AtomicUsize::new(0);
+        let first = fetched_with(&cache, "https://example.com/usage.json", 290, |url| {
+            calls.fetch_add(1, SeqCst);
+            // Must be able to acquire the cache mutex while network I/O is running.
+            assert!(cache.try_lock().is_ok(), "mutex must not be held across I/O");
+            format!("ok:{url}")
+        });
+        assert_eq!(first, "ok:https://example.com/usage.json");
+        assert_eq!(calls.load(SeqCst), 1);
+
+        let second = fetched_with(&cache, "https://example.com/usage.json", 290, |_| {
+            calls.fetch_add(1, SeqCst);
+            "unexpected".into()
+        });
+        assert_eq!(second, "ok:https://example.com/usage.json");
+        assert_eq!(calls.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn limits_never_touches_disabled_ai_sources() {
+        let cfg = goat_core::config::Ai { t3: false, claude: false, codex: false, ..Default::default() };
+        let t3_called = AtomicBool::new(false);
+        let claude_cli_called = AtomicBool::new(false);
+        let claude_app_called = AtomicBool::new(false);
+        let codex_called = AtomicBool::new(false);
+
+        let (plans, found) = collect_limits_with(
+            &cfg,
+            || {
+                claude_cli_called.store(true, SeqCst);
+                None
+            },
+            || {
+                claude_app_called.store(true, SeqCst);
+                (true, None)
+            },
+            || {
+                codex_called.store(true, SeqCst);
+                (Some(123), None)
+            },
+            || {
+                t3_called.store(true, SeqCst);
+                Some(vec![])
+            },
+            |_| vec![],
+        );
+
+        assert!(plans.is_empty());
+        assert_eq!(found, Found { codex_since: None, t3: None, claude: false, own: vec![] });
+        assert!(!t3_called.load(SeqCst));
+        assert!(!claude_cli_called.load(SeqCst));
+        assert!(!claude_app_called.load(SeqCst));
+        assert!(!codex_called.load(SeqCst));
+    }
+
+    #[test]
+    fn clips_gate_drops_disabled_or_revision_changed_captures() {
+        let enabled = AtomicBool::new(false);
+        let rev = AtomicU64::new(1);
+        let read_called = AtomicBool::new(false);
+
+        let disabled = capture_if_active(
+            &|| enabled.load(SeqCst),
+            &|| rev.load(SeqCst),
+            || {
+                read_called.store(true, SeqCst);
+                Some("secret")
+            },
+        );
+        assert_eq!(disabled, None);
+        assert!(!read_called.load(SeqCst));
+
+        enabled.store(true, SeqCst);
+        let stale = capture_if_active(
+            &|| enabled.load(SeqCst),
+            &|| rev.load(SeqCst),
+            || {
+                rev.fetch_add(1, SeqCst);
+                Some("stale")
+            },
+        );
+        assert_eq!(stale, None);
+
+        let ok = capture_if_active(&|| enabled.load(SeqCst), &|| rev.load(SeqCst), || Some("fresh"));
+        assert_eq!(ok, Some("fresh"));
+    }
+
+    #[test]
+    fn service_hubs_notif_provider_bridges_subscribers_snapshots_and_dismiss() {
+        let hubs = ServiceHubs::shared();
+        // Test pure-Rust bridge via ServiceHubs without spawning WinRT threads.
+        let notif_hub = Arc::clone(&hubs.notify);
+        let provider = ShellNotifProvider {
+            hubs: Arc::clone(&hubs),
+            port: HubPort { handle: Arc::new(Mutex::new(None)) },
+        };
+        assert_eq!(notif_hub.subscriber_count(), 0);
+        let sub = provider.subscribe();
+        assert_eq!(notif_hub.subscriber_count(), 1);
+
+        let seen = Arc::new(Mutex::new(Vec::<Vec<NotifItem>>::new()));
+        let seen_cb = Arc::clone(&seen);
+        let hook = provider.on_update(Arc::new(move |items| {
+            seen_cb.lock().unwrap().push(items);
+        }));
+        assert!(hook.is_some());
+
+        notif_hub.publish(NotifySnapshot {
+            access_granted: Some(true),
+            unread_count: 1,
+            items: vec![goat_core::hubs::NotifySummary::bounded(7, "Mail", "mail.aumid", "Hi", "Body", 123_000, false)],
+            ..Default::default()
+        });
+        assert_eq!(provider.access_granted(), Some(true));
+        let snap = provider.snapshot().expect("snapshot");
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].id, 7);
+        assert_eq!(snap[0].title, "Hi");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        drop(hook);
+        notif_hub.publish(NotifySnapshot::default());
+        assert_eq!(seen.lock().unwrap().len(), 1, "unregistered hook must not receive updates");
+
+        drop(sub);
+        assert_eq!(notif_hub.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn service_hubs_media_provider_bridges_timestamps_empty_state_and_subscribers() {
+        let hubs = ServiceHubs::shared();
+        let provider = ShellMediaProvider {
+            hubs: Arc::clone(&hubs),
+            port: HubPort { handle: Arc::new(Mutex::new(None)) },
+        };
+        assert_eq!(hubs.media.subscriber_count(), 0);
+        let sub = provider.subscribe();
+        assert_eq!(hubs.media.subscriber_count(), 1);
+
+        let seen = Arc::new(Mutex::new(Vec::<Option<IslandMediaSnapshot>>::new()));
+        let seen_cb = Arc::clone(&seen);
+        let hook = provider.on_update(Arc::new(move |snap| {
+            seen_cb.lock().unwrap().push(snap);
+        }));
+
+        // Empty snapshot maps to None.
+        assert!(map_media_snapshot(&HubMediaSnapshot::default(), 10_000, 5_000).is_none());
+
+        let now_unix = now_unix_ms();
+        hubs.media.publish(HubMediaSnapshot {
+            app_id: "Spotify.exe".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            playing: true,
+            can_seek: true,
+            position_ms: 4_000,
+            duration_ms: 120_000,
+            updated_at_ms: now_unix.saturating_sub(250),
+            rate: 1.0,
+            sources: 2,
+            player_index: 1,
+            ..Default::default()
+        });
+        let snap = provider.snapshot().expect("media snapshot");
+        assert_eq!(snap.title, "Song");
+        assert!(!snap.no_seek);
+        assert_eq!(snap.player, 1);
+        assert_eq!(snap.players, 2);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let mapped_tick = map_media_snapshot(
+            &HubMediaSnapshot { title: "T".into(), updated_at_ms: 9_700, ..Default::default() },
+            10_000,
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(mapped_tick.updated_at_ms, 4_700);
+
+        drop(hook);
+        drop(sub);
+        assert_eq!(hubs.media.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn service_hubs_audio_metrics_and_cancel_all_work_cleanly() {
+        let hubs = ServiceHubs::shared();
+        let audio = ShellAudioProvider {
+            hubs: Arc::clone(&hubs),
+            port: HubPort { handle: Arc::new(Mutex::new(None)) },
+        };
+        let metrics = ShellMetricsProvider { hubs: Arc::clone(&hubs) };
+
+        let a_sub = audio.subscribe();
+        let m_sub = metrics.subscribe();
+        assert!(hubs.audio.is_active());
+        assert!(hubs.metrics.is_active());
+
+        hubs.audio.publish(goat_core::hubs::AudioSnapshot {
+            master_volume: 0.65,
+            master_muted: true,
+            ..Default::default()
+        });
+        assert_eq!(audio.master_volume(), Some((0.65, true)));
+        // Same mute state is an immediate no-op Ok(()).
+        assert!(audio.set_master_mute(true).is_ok());
+
+        hubs.metrics.publish(goat_core::hubs::MetricsSnapshot {
+            cpu_pct: 25.0,
+            ram_used_bytes: 1024,
+            ram_total_bytes: 4096,
+            disk_bps: 500,
+            net_rx_bps: 300.0,
+            net_tx_bps: 200.0,
+            ..Default::default()
+        });
+        let m = metrics.snapshot().expect("metrics snapshot");
+        assert_eq!(m.cpu_pct, 25.0);
+        assert_eq!(m.net_bps, 500);
+
+        hubs.cancel_all();
+        assert!(hubs.audio.is_cancelled());
+        assert!(hubs.metrics.is_cancelled());
+        assert!(hubs.media.is_cancelled());
+        assert!(hubs.notify.is_cancelled());
+        assert!(hubs.power_net.is_cancelled());
+
+        drop((a_sub, m_sub));
+        assert_eq!(hubs.audio.subscriber_count(), 0);
+        assert_eq!(hubs.metrics.subscriber_count(), 0);
+    }
 }

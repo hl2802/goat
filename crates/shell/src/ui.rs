@@ -3,6 +3,8 @@
 use crate::state::*;
 use goat_compose::{Align, Bitmap, Painter, TextStyle};
 use goat_core::color::{Color, Palette};
+use goat_core::looks::DesignTokens;
+use goat_core::support::CapabilityStatus;
 use goat_core::{rect, Rect};
 use std::rc::Rc;
 
@@ -97,6 +99,8 @@ pub enum Role {
     Radio(bool),
     Slider,
     Field,
+    Badge,
+    Diagnostic,
 }
 
 #[derive(Clone)]
@@ -122,6 +126,12 @@ pub struct Spot {
     pub take: Option<u64>,
     /// The sprite that gives way when this is pressed.
     pub pic: Option<String>,
+    /// False when the control is disabled (read-only / non-interactive in UIA).
+    pub enabled: bool,
+    /// Validation or capability error text surfaced to UIA.
+    pub error: Option<String>,
+    /// Additional status text (capability state or diagnostic value) for UIA.
+    pub state_text: Option<String>,
 }
 
 /// A picture that keeps its identity between redraws, so it can glide to its new place.
@@ -176,6 +186,7 @@ pub struct Ui<'a, 'p> {
     pub p: &'a mut Painter<'p>,
     pub st: &'a State,
     pub c: Palette,
+    pub tokens: DesignTokens,
     pub out: Out,
     pub ctx: Ctx,
 }
@@ -199,7 +210,12 @@ pub enum Kind {
 
 impl<'a, 'p> Ui<'a, 'p> {
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
-        Ui { p, st, c: st.pal, out: Out::default(), ctx }
+        let tokens = DesignTokens::for_look_with_system(&st.cfg.look, st.pal.dark, Some(st.accent), false, !st.look.animations, p.scale);
+        Ui { p, st, c: st.pal, tokens, out: Out::default(), ctx }
+    }
+    #[allow(dead_code)] // Consumed by M4-B views
+    pub fn with_tokens(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx, tokens: DesignTokens) -> Self {
+        Ui { p, st, c: tokens.palette, tokens, out: Out::default(), ctx }
     }
     pub fn style(size: f32, weight: u16, color: Color, align: Align) -> TextStyle {
         TextStyle { size, weight, align, color, wrap: false }
@@ -237,8 +253,99 @@ impl<'a, 'p> Ui<'a, 'p> {
             drag: None,
             take: None,
             pic: None,
+            enabled: true,
+            error: None,
+            state_text: None,
         });
         self.out.spots.last_mut().unwrap()
+    }
+    #[allow(dead_code)] // Consumed by M4-B views
+    pub fn focus_ring(&self, r: Rect, radius: f32) {
+        let fm = self.tokens.focus_ring;
+        let ring = r.inset(-fm.offset, -fm.offset);
+        self.p.stroke(ring, radius + fm.radius_pad, fm.width, self.tokens.border_focus);
+    }
+    #[allow(dead_code)] // Consumed by M4-B views
+    pub fn disabled_button(&mut self, r: Rect, glyph: Option<char>, label: &str, reason: Option<&str>) -> &mut Spot {
+        let q = (r.h / 2.0).min(self.tokens.radius_md);
+        self.p.fill(r, q, self.tokens.surface_base);
+        self.p.stroke(r, q, self.tokens.border_width, self.tokens.border);
+        let fg = self.tokens.disabled;
+        match glyph {
+            Some(gl) if label.is_empty() => self.p.icon(gl, r, 14.0, fg),
+            Some(gl) => {
+                let w = self.p.measure(label, self.tokens.font_md, 600) + 22.0;
+                let mut row = r.center(w.min(r.w - self.tokens.space_md), r.h);
+                self.p.icon(gl, row.cut_left(16.0), 14.0, fg);
+                row.cut_left(6.0);
+                self.text(label, row, self.tokens.font_md, 600, fg);
+            }
+            None => self.center(label, r.inset(self.tokens.space_sm, 0.0), self.tokens.font_md, 600, fg),
+        }
+        let s = self.spot(r, label, q, Act::None);
+        s.glow = None;
+        s.enabled = false;
+        s.state_text = reason.map(str::to_string);
+        s.tip = reason.map(str::to_string);
+        s
+    }
+    #[allow(dead_code)] // Consumed by M4-B views
+    pub fn error_banner(&self, r: Rect, message: &str) {
+        let radius = self.tokens.radius_md.min(r.h / 2.0);
+        self.p.fill(r, radius, self.tokens.bad.alpha(if self.tokens.high_contrast { 0.25 } else { 0.14 }));
+        self.p.stroke(r, radius, self.tokens.border_width, self.tokens.bad);
+        let mut a = r.inset(self.tokens.space_md, 0.0);
+        self.p.icon(g::INFO, a.cut_left(18.0), 14.0, self.tokens.bad);
+        a.cut_left(self.tokens.space_sm);
+        self.text(message, a, self.tokens.font_sm, 600, self.tokens.text_primary);
+    }
+    #[allow(dead_code)] // Consumed by M4-B views
+    pub fn capability_badge(&mut self, r: Rect, status: CapabilityStatus, label: &str, fallback_act: Option<Act>) -> &mut Spot {
+        let (tone, state_label, interactive) = match status {
+            CapabilityStatus::Supported => (self.tokens.good, None, false),
+            CapabilityStatus::Limited(reason) => (self.tokens.warn, Some(reason), fallback_act.is_some()),
+            CapabilityStatus::FallbackSettings(uri) => (self.tokens.accent, Some(uri), fallback_act.is_some()),
+            CapabilityStatus::Unavailable(reason) => (self.tokens.disabled, Some(reason), false),
+        };
+        let q = (r.h / 2.0).min(self.tokens.radius_sm);
+        let bg = if self.tokens.high_contrast { self.tokens.surface_raised } else { tone.alpha(0.16) };
+        self.p.fill(r, q, bg);
+        self.p.stroke(r, q, self.tokens.border_width, tone);
+        let fg = if matches!(status, CapabilityStatus::Unavailable(_)) { self.tokens.disabled } else { self.tokens.text_primary };
+        self.center(label, r.inset(self.tokens.space_sm, 0.0), self.tokens.font_sm, 600, fg);
+        let act = if interactive { fallback_act.unwrap_or(Act::None) } else { Act::None };
+        let s = self.spot(r, label, q, act);
+        s.role = Role::Badge;
+        s.enabled = interactive;
+        if !interactive {
+            s.glow = None;
+        }
+        s.state_text = state_label.map(str::to_string);
+        if let Some(reason) = status.reason() {
+            s.tip = Some(reason.to_string());
+        }
+        s
+    }
+    #[allow(dead_code)] // Consumed by M4-B views
+    pub fn diagnostic_row(&mut self, r: Rect, name: &str, value: &str, ok: Option<bool>) -> &mut Spot {
+        self.p.fill(r, self.tokens.radius_md, self.tokens.surface_base);
+        self.p.stroke(r, self.tokens.radius_md, self.tokens.border_width, self.tokens.border);
+        let mut a = r.inset(self.tokens.space_lg, 0.0);
+        if let Some(good) = ok {
+            let dot = a.cut_left(10.0);
+            self.p.circle(dot.cx(), dot.cy(), 4.0, if good { self.tokens.good } else { self.tokens.warn });
+            a.cut_left(self.tokens.space_sm);
+        }
+        let val_w = (self.p.measure(value, self.tokens.font_sm, 600) + self.tokens.space_sm).min(a.w * 0.55);
+        let val_rect = a.cut_right(val_w);
+        self.text(name, a, self.tokens.font_md, 400, self.tokens.text_dim);
+        self.right(value, val_rect, self.tokens.font_sm, 600, self.tokens.text_primary);
+        let s = self.spot(r, name, self.tokens.radius_md, Act::None);
+        s.role = Role::Diagnostic;
+        s.glow = None;
+        s.detail = value.to_string();
+        s.state_text = Some(value.to_string());
+        s
     }
     pub fn icon_button(&mut self, r: Rect, glyph: char, label: &str, act: Act) -> &mut Spot {
         self.p.icon(glyph, r, 15.0, self.c.dim);
@@ -427,4 +534,160 @@ pub fn bytes(n: u64) -> String {
     };
     let s = if v >= 100.0 || u == "KB" { format!("{v:.0}") } else { format!("{v:.1}") };
     format!("{} {}", if goat_core::i18n::decimal_comma() { s.replace('.', ",") } else { s }, goat_core::i18n::tr(u))
+}
+
+/// Keyboard navigation key events handled by [`FocusRing`].
+#[allow(dead_code)] // Consumed by M4-B views
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusKey {
+    Tab,
+    BackTab,
+    Escape,
+    Enter,
+    Space,
+}
+
+/// Result of handling a focus key event.
+#[allow(dead_code)] // Consumed by M4-B views
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusNav {
+    Focus(usize),
+    Activate(usize),
+    Close,
+    None,
+}
+
+/// Computes the next index in a wrap-around focus loop for `count` items.
+#[allow(dead_code)] // Consumed by M4-B views
+pub fn next_focus(current: Option<usize>, count: usize, backward: bool) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    Some(match current {
+        None => if backward { count - 1 } else { 0 },
+        Some(i) => {
+            let i = i.min(count - 1);
+            if backward {
+                (i + count - 1) % count
+            } else {
+                (i + 1) % count
+            }
+        }
+    })
+}
+
+/// Computes the next focusable enabled index with Tab/Shift+Tab wrap-around.
+#[allow(dead_code)] // Consumed by M4-B views
+pub fn next_enabled_focus(current: Option<usize>, enabled: &[bool], backward: bool) -> Option<usize> {
+    let count = enabled.len();
+    if count == 0 || !enabled.iter().any(|&e| e) {
+        return None;
+    }
+    let mut candidate = current;
+    for _ in 0..count {
+        let next = next_focus(candidate, count, backward)?;
+        if enabled[next] {
+            return Some(next);
+        }
+        candidate = Some(next);
+    }
+    None
+}
+
+/// Stateful keyboard focus loop over a page's controls (Tab/Shift+Tab wrap-around, Escape close, Enter/Space activate).
+#[allow(dead_code)] // Consumed by M4-B views
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FocusRing {
+    pub focused: Option<usize>,
+    pub enabled: Vec<bool>,
+}
+
+#[allow(dead_code)] // Consumed by M4-B views
+impl FocusRing {
+    pub fn new(count: usize) -> Self {
+        Self { focused: None, enabled: vec![true; count] }
+    }
+
+    pub fn from_spots(spots: &[Spot]) -> Self {
+        Self {
+            focused: None,
+            enabled: spots.iter().map(|s| s.enabled && !matches!(s.role, Role::Badge | Role::Diagnostic)).collect(),
+        }
+    }
+
+    pub fn step(&mut self, backward: bool) -> Option<usize> {
+        self.focused = next_enabled_focus(self.focused, &self.enabled, backward);
+        self.focused
+    }
+
+    pub fn handle_key(&mut self, key: FocusKey) -> FocusNav {
+        match key {
+            FocusKey::Tab => self.step(false).map_or(FocusNav::None, FocusNav::Focus),
+            FocusKey::BackTab => self.step(true).map_or(FocusNav::None, FocusNav::Focus),
+            FocusKey::Escape => {
+                self.focused = None;
+                FocusNav::Close
+            }
+            FocusKey::Enter | FocusKey::Space => match self.focused {
+                Some(i) if self.enabled.get(i).copied().unwrap_or(false) => FocusNav::Activate(i),
+                _ => FocusNav::None,
+            },
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.focused = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use goat_core::edit::TextBox;
+
+    #[test]
+    fn focus_loop_wraps_forward_and_backward() {
+        assert_eq!(next_focus(None, 0, false), None);
+        assert_eq!(next_focus(None, 3, false), Some(0));
+        assert_eq!(next_focus(None, 3, true), Some(2));
+        assert_eq!(next_focus(Some(0), 3, false), Some(1));
+        assert_eq!(next_focus(Some(2), 3, false), Some(0));
+        assert_eq!(next_focus(Some(0), 3, true), Some(2));
+        assert_eq!(next_focus(Some(1), 3, true), Some(0));
+    }
+
+    #[test]
+    fn focus_ring_skips_disabled_items_handles_escape_and_enter() {
+        let mut ring = FocusRing { focused: None, enabled: vec![true, false, true] };
+        assert_eq!(ring.handle_key(FocusKey::Enter), FocusNav::None);
+        assert_eq!(ring.handle_key(FocusKey::Tab), FocusNav::Focus(0));
+        assert_eq!(ring.handle_key(FocusKey::Enter), FocusNav::Activate(0));
+        assert_eq!(ring.handle_key(FocusKey::Tab), FocusNav::Focus(2));
+        assert_eq!(ring.handle_key(FocusKey::Space), FocusNav::Activate(2));
+        assert_eq!(ring.handle_key(FocusKey::Tab), FocusNav::Focus(0));
+        assert_eq!(ring.handle_key(FocusKey::BackTab), FocusNav::Focus(2));
+        assert_eq!(ring.handle_key(FocusKey::Escape), FocusNav::Close);
+        assert_eq!(ring.focused, None);
+
+        let mut all_disabled = FocusRing { focused: None, enabled: vec![false, false] };
+        assert_eq!(all_disabled.handle_key(FocusKey::Tab), FocusNav::None);
+    }
+
+    #[test]
+    fn vietnamese_ime_composition_and_commit_stay_intact() {
+        let mut tb = TextBox::new("gõ ");
+        tb.set_preedit("vie", 3);
+        assert!(tb.composing());
+        assert_eq!(tb.display_text(), "gõ vie");
+        assert_eq!(tb.preedit_range(), Some((3, 6)));
+
+        tb.set_preedit("việt", 4);
+        assert_eq!(tb.display_text(), "gõ việt");
+        assert_eq!(tb.display_caret(), 7);
+
+        tb.commit_preedit("việt");
+        assert!(!tb.composing());
+        assert_eq!(tb.text, "gõ việt");
+        assert_eq!(tb.caret, 7);
+    }
 }

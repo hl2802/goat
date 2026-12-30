@@ -482,14 +482,17 @@ pub fn cancel_ime(h: isize) {
     }
 }
 
-/// Send a request to the instance that is already running.
-pub fn call(c: Call) -> Option<u32> {
+/// Send a request to the instance that is already running, capturing its `ProcessIdentity`
+/// before posting the message so callers never wait on a reused PID.
+pub fn call(c: Call) -> Option<goat_platform::util::ProcessIdentity> {
     unsafe {
         let h = FindWindowW(HOST, &home()).ok()?;
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
-        PostMessageW(Some(h), call_message(), WPARAM(c as usize), LPARAM(0)).ok().map(|_| pid)
+        let identity = goat_platform::util::process_identity(pid)?;
+        PostMessageW(Some(h), call_message(), WPARAM(c as usize), LPARAM(0)).ok()?;
+        Some(identity)
     }
 }
 
