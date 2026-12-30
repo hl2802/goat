@@ -115,12 +115,90 @@ impl ScreenTime {
 
 /// goat is removed and the settings stay: what nobody would miss goes, copies of what is elsewhere and notes of the program to itself.
 pub fn forget(dir: &Path) {
-    for f in ["claude.json", "crash.txt", "update.json", "timer.json"] {
+    for f in ["claude.json", "crash.txt", "crash-state.json", "taskbar-journal.json", "update.json", "timer.json"] {
         let _ = std::fs::remove_file(dir.join(f));
     }
     let _ = std::fs::remove_dir_all(dir.join("calendars"));
     // Only goes if nothing is left in it.
     let _ = std::fs::remove_dir(dir);
+}
+
+pub const TASKBAR_JOURNAL_SCHEMA: u32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JournalStatus {
+    Staged,
+    Active,
+    Restoring,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskbarJournal {
+    pub schema_version: u32,
+    pub generation: u64,
+    pub session_id: u32,
+    pub owner_pid: u32,
+    pub owner_create_time: u64,
+    pub original_appbar_state: u32,
+    pub status: JournalStatus,
+}
+
+impl TaskbarJournal {
+    pub fn from_json(text: &str) -> Option<Self> {
+        let j: Self = serde_json::from_str(text).ok()?;
+        (j.schema_version == TASKBAR_JOURNAL_SCHEMA).then_some(j)
+    }
+
+    pub fn from_legacy_text(text: &str, session_id: u32, default_appbar_state: u32) -> Self {
+        let original_appbar_state = text.trim().parse::<u32>().unwrap_or(default_appbar_state);
+        Self {
+            schema_version: TASKBAR_JOURNAL_SCHEMA,
+            generation: 0,
+            session_id,
+            owner_pid: 0,
+            owner_create_time: 0,
+            original_appbar_state,
+            status: JournalStatus::Active,
+        }
+    }
+}
+
+pub const CRASH_WINDOW_SECS: i64 = 120;
+pub const CRASH_LIMIT: usize = 3;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CrashTracker {
+    pub recent_crashes: Vec<i64>,
+    pub persistent_safe_mode: bool,
+}
+
+impl CrashTracker {
+    pub fn record_crash(&mut self, now_unix: i64) -> bool {
+        self.recent_crashes.retain(|&ts| ts <= now_unix && now_unix - ts <= CRASH_WINDOW_SECS);
+        self.recent_crashes.push(now_unix);
+        if self.recent_crashes.len() >= CRASH_LIMIT {
+            self.persistent_safe_mode = true;
+        }
+        self.persistent_safe_mode
+    }
+
+    pub fn clear_safe_mode(&mut self) {
+        self.persistent_safe_mode = false;
+        self.recent_crashes.clear();
+    }
+
+    pub fn clear_streak(&mut self) {
+        self.recent_crashes.clear();
+    }
+
+    pub fn load_from(dir: &Path) -> Self {
+        load(&dir.join("crash-state.json"))
+    }
+
+    pub fn save_to(&self, dir: &Path) -> std::io::Result<()> {
+        save(&dir.join("crash-state.json"), self)
+    }
 }
 
 #[cfg(test)]
@@ -181,5 +259,79 @@ mod tests {
         s.add(d, "Edge", 60);
         assert_eq!((s.total(d), s.top(d, 1)), (210, vec![("Edge".into(), 120)]));
         assert_eq!(s.days.len(), 1);
+    }
+    #[test]
+    fn taskbar_journal_roundtrip_and_legacy() {
+        let dir = std::env::temp_dir().join(format!("goat-journal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("taskbar-journal.json");
+        let j = TaskbarJournal {
+            schema_version: TASKBAR_JOURNAL_SCHEMA,
+            generation: 2,
+            session_id: 1,
+            owner_pid: 4242,
+            owner_create_time: 133_000_000_000_000_000,
+            original_appbar_state: 1,
+            status: JournalStatus::Staged,
+        };
+        save(&path, &j).unwrap();
+        let loaded: TaskbarJournal = serde_json::from_str(&read(&path).unwrap()).unwrap();
+        assert_eq!(loaded, j);
+
+        let legacy = TaskbarJournal::from_legacy_text("3\n", 7, 1);
+        assert_eq!(legacy.schema_version, 1);
+        assert_eq!(legacy.generation, 0);
+        assert_eq!(legacy.session_id, 7);
+        assert_eq!(legacy.original_appbar_state, 3);
+        assert_eq!(legacy.status, JournalStatus::Active);
+
+        let legacy_bad = TaskbarJournal::from_legacy_text("oops", 7, 1);
+        assert_eq!(legacy_bad.original_appbar_state, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn crash_tracker_trips_and_clears_safe_mode() {
+        let mut t = CrashTracker::default();
+        assert!(!t.record_crash(1000));
+        assert!(!t.record_crash(1060));
+        assert!(!t.persistent_safe_mode);
+        // 3rd crash within 120s trips persistent safe mode.
+        assert!(t.record_crash(1119));
+        assert!(t.persistent_safe_mode);
+
+        // Clearing safe mode resets BOTH persistent_safe_mode and recent_crashes.
+        t.clear_safe_mode();
+        assert!(!t.persistent_safe_mode);
+        assert!(t.recent_crashes.is_empty());
+
+        // Immediate single crash right after clearing does not re-trip.
+        assert!(!t.record_crash(1125));
+
+        // Spaced crashes outside 120s window prune older entries and never trip.
+        let mut spaced = CrashTracker::default();
+        assert!(!spaced.record_crash(1000));
+        assert!(!spaced.record_crash(1100));
+        assert!(!spaced.record_crash(1200)); // 1000 is pruned (>120s)
+        assert!(!spaced.persistent_safe_mode);
+        assert_eq!(spaced.recent_crashes, vec![1100, 1200]);
+
+        // Clean exit clears streak.
+        spaced.clear_streak();
+        assert!(spaced.recent_crashes.is_empty());
+        assert!(!spaced.persistent_safe_mode);
+
+        // Disk persistence round-trip.
+        let dir = std::env::temp_dir().join(format!("goat-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut disk = CrashTracker::default();
+        disk.record_crash(10);
+        disk.record_crash(20);
+        disk.record_crash(30);
+        disk.save_to(&dir).unwrap();
+        let reloaded = CrashTracker::load_from(&dir);
+        assert!(reloaded.persistent_safe_mode);
+        assert_eq!(reloaded.recent_crashes, vec![10, 20, 30]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

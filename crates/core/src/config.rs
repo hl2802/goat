@@ -58,6 +58,139 @@ choice!(Units { Celsius, Fahrenheit });
 choice!(Size { Normal, Small, Large, Larger });
 choice!(Engine { Google, DuckDuckGo, Bing, Brave });
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PerformanceProfile {
+    Eco,
+    #[default]
+    Balanced,
+    Performance,
+    Gaming,
+    Presentation,
+}
+
+impl PerformanceProfile {
+    pub const ALL: &'static [PerformanceProfile] = &[
+        PerformanceProfile::Eco,
+        PerformanceProfile::Balanced,
+        PerformanceProfile::Performance,
+        PerformanceProfile::Gaming,
+        PerformanceProfile::Presentation,
+    ];
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerformanceCfg {
+    pub profile: PerformanceProfile,
+    pub auto_adapt: bool,
+}
+
+impl Default for PerformanceCfg {
+    fn default() -> Self {
+        Self { profile: PerformanceProfile::Balanced, auto_adapt: true }
+    }
+}
+
+/// Resolves the active [`PerformanceProfile`] from user configuration and runtime context.
+pub const fn effective_profile(
+    configured: PerformanceProfile,
+    auto_adapt: bool,
+    on_battery_saver: bool,
+    fullscreen_game: bool,
+    presentation_focus: bool,
+) -> PerformanceProfile {
+    if !auto_adapt {
+        return configured;
+    }
+    if fullscreen_game {
+        PerformanceProfile::Gaming
+    } else if presentation_focus {
+        PerformanceProfile::Presentation
+    } else if on_battery_saver {
+        PerformanceProfile::Eco
+    } else {
+        configured
+    }
+}
+
+/// Runtime resource budget derived from an effective [`PerformanceProfile`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdaptiveBudget {
+    pub profile: PerformanceProfile,
+    /// Stats sampler interval (ms) when bar islands are visible.
+    pub stats_interval_ms: u64,
+    /// Stats sampler interval (ms) when a stats widget is open.
+    pub stats_widget_interval_ms: u64,
+    /// Delay (ms) after closing a panel before trimming GPU/D2D memory.
+    pub trim_delay_ms: u64,
+    /// Whether to trim GPU/D2D surfaces aggressively on hide/idle.
+    pub aggressive_trim: bool,
+    /// Maximum cached icon/thumbnail entries retained in memory.
+    pub thumbnail_cache_cap: usize,
+    /// Forces reduced-motion transitions for this profile.
+    pub reduced_motion: bool,
+    /// Prefers solid backdrop fallback instead of live blur for power/latency savings.
+    pub blur_fallback: bool,
+}
+
+impl AdaptiveBudget {
+    pub const fn for_profile(profile: PerformanceProfile) -> Self {
+        match profile {
+            PerformanceProfile::Eco => Self {
+                profile,
+                stats_interval_ms: 4000,
+                stats_widget_interval_ms: 2000,
+                trim_delay_ms: 1500,
+                aggressive_trim: true,
+                thumbnail_cache_cap: 150,
+                reduced_motion: true,
+                blur_fallback: true,
+            },
+            PerformanceProfile::Balanced => Self {
+                profile,
+                stats_interval_ms: 2000,
+                stats_widget_interval_ms: 1000,
+                trim_delay_ms: 5000,
+                aggressive_trim: false,
+                thumbnail_cache_cap: 500,
+                reduced_motion: false,
+                blur_fallback: false,
+            },
+            PerformanceProfile::Performance => Self {
+                profile,
+                stats_interval_ms: 1000,
+                stats_widget_interval_ms: 500,
+                trim_delay_ms: 15_000,
+                aggressive_trim: false,
+                thumbnail_cache_cap: 800,
+                reduced_motion: false,
+                blur_fallback: false,
+            },
+            PerformanceProfile::Gaming => Self {
+                profile,
+                stats_interval_ms: 5000,
+                stats_widget_interval_ms: 2500,
+                trim_delay_ms: 500,
+                aggressive_trim: true,
+                thumbnail_cache_cap: 100,
+                reduced_motion: true,
+                blur_fallback: true,
+            },
+            PerformanceProfile::Presentation => Self {
+                profile,
+                stats_interval_ms: 3000,
+                stats_widget_interval_ms: 1500,
+                trim_delay_ms: 3000,
+                aggressive_trim: false,
+                thumbnail_cache_cap: 300,
+                reduced_motion: true,
+                blur_fallback: false,
+            },
+        }
+    }
+}
+
 impl Size {
     pub fn factor(self) -> f32 {
         match self {
@@ -142,6 +275,7 @@ pub struct Config {
     pub games: Games,
     pub feeds: Feeds,
     pub ai: Ai,
+    pub performance: PerformanceCfg,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -282,6 +416,7 @@ pub struct Feeds {
     pub github: String,
     pub calendars: Vec<String>,
     pub clipboard: bool,
+    pub screen_time: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -310,7 +445,7 @@ impl Default for General {
             size: Size::Normal,
             replace_taskbar: false,
             win_key: true,
-            alt_tab: true,
+            alt_tab: false,
             media_keys: true,
             clips_key: true,
             clock: Clock::Auto,
@@ -386,13 +521,13 @@ impl Default for Games {
 }
 impl Default for Feeds {
     fn default() -> Self {
-        Self { github: String::new(), calendars: vec![], clipboard: true }
+        Self { github: String::new(), calendars: vec![], clipboard: true, screen_time: true }
     }
 }
 
 impl Default for Ai {
     fn default() -> Self {
-        Self { t3: true, claude: true, codex: true, sources: vec![], number: Number::Fullest, count: Count::Left, detail: Detail::Rings, warn: true, accounts: BTreeMap::new() }
+        Self { t3: false, claude: false, codex: false, sources: vec![], number: Number::Fullest, count: Count::Left, detail: Detail::Rings, warn: true, accounts: BTreeMap::new() }
     }
 }
 impl Ai {
@@ -435,6 +570,7 @@ impl Config {
             games: section(&t, "games"),
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
+            performance: section(&t, "performance"),
         };
         c.repair();
         c
@@ -557,5 +693,65 @@ mod tests {
         let c = Config::parse("[look]\ntint = 9.0\naccent = \"red\"\n[alerts]\nseconds = 0\n");
         assert_eq!((c.look.tint, c.look.accent.as_str(), c.alerts.seconds), (0.95, "", 2));
         assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
+    }
+    #[test]
+    fn new_user_defaults_opt_out_of_alt_tab_and_ai_while_preserving_saved_overrides() {
+        let def = Config::default();
+        assert!(!def.general.alt_tab);
+        assert!(!def.general.replace_taskbar);
+        assert!(!def.ai.t3);
+        assert!(!def.ai.claude);
+        assert!(!def.ai.codex);
+        assert_eq!(def.alerts.agents, Agents::Off);
+
+        let saved = Config::parse("[general]\nalt_tab = true\n[ai]\nt3 = true\nclaude = true\ncodex = true\n[alerts]\nagents = \"needed\"\n");
+        assert!(saved.general.alt_tab);
+        assert!(saved.ai.t3);
+        assert!(saved.ai.claude);
+        assert!(saved.ai.codex);
+        assert_eq!(saved.alerts.agents, Agents::Needed);
+    }
+
+    #[test]
+    fn performance_profile_and_screen_time_are_backward_compatible() {
+        let legacy = Config::parse("[general]\nreplace_taskbar = false\n");
+        assert_eq!(legacy.performance.profile, PerformanceProfile::Balanced);
+        assert!(legacy.performance.auto_adapt);
+        assert!(legacy.feeds.screen_time);
+
+        for profile in PerformanceProfile::ALL {
+            let mut c = Config::default();
+            c.performance.profile = *profile;
+            c.performance.auto_adapt = false;
+            c.feeds.screen_time = false;
+            let round = Config::parse(&toml::to_string_pretty(&c).unwrap());
+            assert_eq!(round.performance, c.performance);
+            assert!(!round.feeds.screen_time);
+        }
+    }
+
+    #[test]
+    fn effective_profile_and_adaptive_budget_honor_triggers_and_manual_override() {
+        assert_eq!(effective_profile(PerformanceProfile::Balanced, true, false, false, false), PerformanceProfile::Balanced);
+        assert_eq!(effective_profile(PerformanceProfile::Balanced, true, true, false, false), PerformanceProfile::Eco);
+        assert_eq!(effective_profile(PerformanceProfile::Balanced, true, false, false, true), PerformanceProfile::Presentation);
+        assert_eq!(effective_profile(PerformanceProfile::Balanced, true, true, true, true), PerformanceProfile::Gaming);
+        assert_eq!(effective_profile(PerformanceProfile::Performance, false, true, true, true), PerformanceProfile::Performance);
+
+        let eco = AdaptiveBudget::for_profile(PerformanceProfile::Eco);
+        let bal = AdaptiveBudget::for_profile(PerformanceProfile::Balanced);
+        let perf = AdaptiveBudget::for_profile(PerformanceProfile::Performance);
+        let gaming = AdaptiveBudget::for_profile(PerformanceProfile::Gaming);
+        let pres = AdaptiveBudget::for_profile(PerformanceProfile::Presentation);
+
+        assert!(eco.reduced_motion && eco.blur_fallback && eco.aggressive_trim);
+        assert!(gaming.reduced_motion && gaming.blur_fallback && gaming.aggressive_trim);
+        assert!(pres.reduced_motion && !pres.blur_fallback);
+        assert!(!bal.reduced_motion && !bal.blur_fallback);
+        assert!(perf.stats_interval_ms < bal.stats_interval_ms);
+        assert!(bal.stats_interval_ms < eco.stats_interval_ms);
+        assert!(perf.thumbnail_cache_cap > bal.thumbnail_cache_cap);
+        assert!(eco.thumbnail_cache_cap < bal.thumbnail_cache_cap);
+        assert!(gaming.thumbnail_cache_cap <= eco.thumbnail_cache_cap);
     }
 }

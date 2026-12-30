@@ -3,7 +3,195 @@ use crate::color::Color;
 use crate::i18n::tr;
 use crate::search::fold;
 use serde::{Deserialize, Serialize, Serializer};
+use std::path::{Component, Path};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Snapshot of the unified clipboard policy shared between Shell and Island.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardSyncState {
+    pub enabled: bool,
+    pub paused: bool,
+    pub capture_private: bool,
+    pub revision: u64,
+    pub skip_apps: Vec<String>,
+}
+
+impl Default for ClipboardSyncState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            paused: false,
+            capture_private: false,
+            revision: 1,
+            skip_apps: Vec::new(),
+        }
+    }
+}
+
+type SyncListener = Arc<dyn Fn(u64) + Send + Sync>;
+
+/// Thread-safe clipboard policy controller coordinating pause, enable/disable,
+/// privacy defaults, skip-list, and monotonic capture revision across Shell and Island.
+pub struct ClipboardSync {
+    inner: Mutex<ClipboardSyncState>,
+    listeners: Mutex<Vec<SyncListener>>,
+}
+
+impl Default for ClipboardSync {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl ClipboardSync {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            inner: Mutex::new(ClipboardSyncState { enabled, ..ClipboardSyncState::default() }),
+            listeners: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn shared(enabled: bool) -> Arc<Self> {
+        Arc::new(Self::new(enabled))
+    }
+
+    pub fn state(&self) -> ClipboardSyncState {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).enabled
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).paused
+    }
+
+    pub fn capture_private(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).capture_private
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).revision
+    }
+
+    pub fn skip_apps(&self) -> Vec<String> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).skip_apps.clone()
+    }
+
+    pub fn can_capture(&self) -> bool {
+        let s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        s.enabled && !s.paused
+    }
+
+    pub fn begin_capture(&self) -> Option<u64> {
+        let s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (s.enabled && !s.paused).then_some(s.revision)
+    }
+
+    pub fn is_current(&self, revision: u64) -> bool {
+        let s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        s.enabled && !s.paused && s.revision == revision
+    }
+
+    fn mutate(&self, f: impl FnOnce(&mut ClipboardSyncState) -> bool) -> u64 {
+        let (changed, rev) = {
+            let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = f(&mut s);
+            if changed {
+                s.revision = s.revision.wrapping_add(1).max(1);
+            }
+            (changed, s.revision)
+        };
+        if changed {
+            let listeners = self.listeners.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for cb in listeners {
+                cb(rev);
+            }
+        }
+        rev
+    }
+
+    pub fn set_enabled(&self, enabled: bool) -> u64 {
+        self.mutate(|s| {
+            if s.enabled == enabled {
+                return false;
+            }
+            s.enabled = enabled;
+            true
+        })
+    }
+
+    pub fn set_paused(&self, paused: bool) -> u64 {
+        self.mutate(|s| {
+            if s.paused == paused {
+                return false;
+            }
+            s.paused = paused;
+            true
+        })
+    }
+
+    pub fn toggle_paused(&self) -> bool {
+        let mut now_paused = false;
+        self.mutate(|s| {
+            s.paused = !s.paused;
+            now_paused = s.paused;
+            true
+        });
+        now_paused
+    }
+
+    pub fn set_capture_private(&self, capture_private: bool) -> u64 {
+        self.mutate(|s| {
+            if s.capture_private == capture_private {
+                return false;
+            }
+            s.capture_private = capture_private;
+            true
+        })
+    }
+
+    pub fn set_skip_apps(&self, skip_apps: Vec<String>) -> u64 {
+        let mut normalized: Vec<String> = Vec::new();
+        for app in skip_apps {
+            let trimmed = app.trim();
+            if !trimmed.is_empty() && !normalized.iter().any(|a| a.eq_ignore_ascii_case(trimmed)) {
+                normalized.push(trimmed.to_string());
+            }
+        }
+        self.mutate(|s| {
+            if s.skip_apps == normalized {
+                return false;
+            }
+            s.skip_apps = normalized;
+            true
+        })
+    }
+
+    pub fn add_skip_app(&self, app: &str) -> u64 {
+        let trimmed = app.trim();
+        if trimmed.is_empty() {
+            return self.revision();
+        }
+        self.mutate(|s| {
+            if s.skip_apps.iter().any(|a| a.eq_ignore_ascii_case(trimmed)) {
+                return false;
+            }
+            s.skip_apps.push(trimmed.to_string());
+            true
+        })
+    }
+
+    pub fn seed_from_shell(&self, enabled: bool, restricted: bool) -> u64 {
+        self.set_enabled(enabled && !restricted)
+    }
+
+    pub fn on_change(&self, cb: SyncListener) {
+        self.listeners.lock().unwrap_or_else(|e| e.into_inner()).push(cb);
+    }
+}
 
 /// The clipboard can report the same capture more than once. Use the stash's
 /// content identity, never a global cooldown that would swallow different shots.
@@ -276,6 +464,66 @@ fn images(v: &[StashItem]) -> Vec<String> {
         .collect()
 }
 
+/// Summary returned by [`audit_legacy_stash`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LegacyStashAudit {
+    pub purged_codes: usize,
+    pub invalid_image_paths: usize,
+    pub remaining_items: usize,
+}
+
+impl LegacyStashAudit {
+    pub fn changed(&self) -> bool {
+        self.purged_codes > 0 || self.invalid_image_paths > 0
+    }
+}
+
+/// Validates that a `StashKind::Image` path is safe and does not escape `stash_dir` (when given).
+pub fn is_contained_image_path(path: &str, stash_dir: Option<&Path>) -> bool {
+    if path.is_empty() || path.chars().any(char::is_control) || path.starts_with("\\\\") {
+        return false;
+    }
+    if path.split(['/', '\\']).any(|seg| seg == "..") {
+        return false;
+    }
+    let p = Path::new(path);
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    if let Some(base) = stash_dir {
+        if p.is_absolute() {
+            return p.starts_with(base);
+        }
+        return !matches!(p.components().next(), Some(Component::Prefix(_) | Component::RootDir));
+    }
+    true
+}
+
+/// Audits a `Stash`, purging legacy unpinned `StashKind::Code` entries and removing any
+/// `StashKind::Image` entries that fail path containment without touching normal user clips.
+pub fn audit_legacy_stash(stash: &mut Stash) -> LegacyStashAudit {
+    audit_legacy_stash_in(stash, None)
+}
+
+pub fn audit_legacy_stash_in(stash: &mut Stash, stash_dir: Option<&Path>) -> LegacyStashAudit {
+    let mut audit = LegacyStashAudit::default();
+    stash.items.retain(|item| {
+        if item.passing() {
+            audit.purged_codes += 1;
+            return false;
+        }
+        if let StashKind::Image(path) = &item.kind {
+            if !is_contained_image_path(path, stash_dir) {
+                audit.invalid_image_paths += 1;
+                return false;
+            }
+        }
+        true
+    });
+    audit.remaining_items = stash.items.len();
+    audit
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,5 +658,82 @@ mod tests {
         let s: Stash = serde_json::from_str(r#"{"items":[{"id":7,"at":5,"pinned":true,"kind":{"Image":"x.png"}}],"next":7}"#).unwrap();
         assert_eq!((s.items[0].picture, s.items[0].pinned), (None, true));
         assert!(!serde_json::to_string(&s).unwrap().contains("picture"));
+    }
+    #[test]
+    fn clipboard_sync_tracks_pause_disable_and_revision_for_stale_drops() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sync = ClipboardSync::shared(true);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = hits.clone();
+        sync.on_change(Arc::new(move |_| {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        assert!(sync.can_capture());
+        assert!(!sync.capture_private());
+        let rev1 = sync.begin_capture().expect("enabled and unpaused");
+        assert!(sync.is_current(rev1));
+
+        // Pausing bumps revision and invalidates prior queued capture rev1.
+        assert!(sync.toggle_paused());
+        assert!(sync.is_paused());
+        assert!(!sync.can_capture());
+        assert!(!sync.is_current(rev1));
+        assert!(sync.begin_capture().is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Unpausing bumps revision again; rev1 remains stale, rev3 is valid.
+        assert!(!sync.toggle_paused());
+        assert!(!sync.is_current(rev1));
+        let rev3 = sync.begin_capture().unwrap();
+        assert!(rev3 > rev1);
+        assert!(sync.is_current(rev3));
+
+        // Disabling from Shell bumps revision and drops rev3.
+        sync.set_enabled(false);
+        assert!(!sync.can_capture());
+        assert!(!sync.is_current(rev3));
+
+        // Restricted seed forces disabled; idempotent call doesn't re-notify.
+        let before = hits.load(Ordering::SeqCst);
+        sync.seed_from_shell(true, true);
+        assert_eq!(hits.load(Ordering::SeqCst), before);
+
+        // Skip-apps deduplicates case-insensitively.
+        sync.add_skip_app("1Password.exe");
+        sync.add_skip_app("1password.exe");
+        assert_eq!(sync.skip_apps(), vec!["1Password.exe".to_string()]);
+    }
+    #[test]
+    fn audit_legacy_stash_purges_unpinned_codes_and_uncontained_images_only() {
+        let mut s = Stash::default();
+        s.push(text("normal note"), 1, None);
+        s.push(StashKind::Files(vec![r"C:\Docs\a.txt".into()]), 2, None);
+        s.push(image("valid"), 3, Some(SHOT));
+        s.push(StashKind::Image(r"..\..\escape.png".into()), 4, Some(SHOT));
+        s.push(StashKind::Image(r"\\server\share\leak.png".into()), 5, Some(SHOT));
+        s.push(StashKind::Code { code: "123456".into(), from: "Auth".into() }, 6, None);
+        s.push(StashKind::Code { code: "999999".into(), from: "Pinned".into() }, 7, None);
+        s.items[0].pinned = true; // the pinned code "999999"
+
+        let audit = audit_legacy_stash(&mut s);
+        assert_eq!(audit.purged_codes, 1);
+        assert_eq!(audit.invalid_image_paths, 2);
+        assert_eq!(audit.remaining_items, 4);
+        assert!(audit.changed());
+
+        assert!(s.items.iter().any(|i| i.kind == text("normal note")));
+        assert!(s.items.iter().any(|i| i.kind == image("valid")));
+        assert!(s.items.iter().any(|i| matches!(&i.kind, StashKind::Code { code, .. } if code == "999999")));
+        assert!(!s.items.iter().any(|i| matches!(&i.kind, StashKind::Code { code, .. } if code == "123456")));
+
+        // Base directory containment check.
+        let mut s2 = Stash::default();
+        let base = Path::new(r"C:\Users\me\AppData\Local\goat\stash");
+        s2.push(StashKind::Image(r"C:\Users\me\AppData\Local\goat\stash\abc\pic.png".into()), 1, None);
+        s2.push(StashKind::Image(r"C:\Users\me\Pictures\outside.png".into()), 2, None);
+        let audit2 = audit_legacy_stash_in(&mut s2, Some(base));
+        assert_eq!(audit2.invalid_image_paths, 1);
+        assert_eq!(audit2.remaining_items, 1);
     }
 }
