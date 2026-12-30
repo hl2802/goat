@@ -81,6 +81,7 @@ const TEXT_SIZE: f32 = 12.0;
 /// The network's speed, always showing: two short lines.
 const SPEED_TEXT: f32 = 11.0;
 /// The widest the speed gets, "↓ 99.9M", at SPEED_TEXT.
+#[cfg(test)]
 const SPEED_TEXT_MAX: f32 = 40.0;
 /// Between the network icon and its speed.
 const SPEED_GAP: f32 = 5.0;

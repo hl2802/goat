@@ -112,11 +112,13 @@ impl MenuRowKind {
 }
 
 /// The rows of a menu of `n` items.
+#[cfg(test)]
 pub fn menu_rows(n: usize) -> Vec<RectF> {
     (0..n).map(|i| RectF { x: PAD, y: PAD + i as f32 * MENU_ROW_H, w: MENU_W - 2.0 * PAD, h: MENU_ROW_H }).collect()
 }
 
 /// A menu's size (DIP).
+#[cfg(test)]
 pub fn menu_size(n: usize) -> (f32, f32) {
     (MENU_W, 2.0 * PAD + n as f32 * MENU_ROW_H)
 }

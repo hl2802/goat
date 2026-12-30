@@ -1,8 +1,10 @@
 //! Reading and writing the Windows clipboard (UI thread only).
 
+#[cfg(any(test, feature = "standalone"))]
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
     GetClipboardFormatNameW, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -31,6 +33,112 @@ const MAX_META_BYTES: usize = 16;
 const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FILES: u32 = 2_000;
+
+/// Pure-Rust snapshot of the shared clipboard policy (crossing the `goat-core` / `goat-island` boundary without Win32 types).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardPolicyState {
+    pub enabled: bool,
+    pub paused: bool,
+    pub capture_private: bool,
+    pub revision: u64,
+    pub skip_apps: Vec<String>,
+}
+
+impl Default for ClipboardPolicyState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            paused: false,
+            capture_private: false,
+            revision: 1,
+            skip_apps: Vec::new(),
+        }
+    }
+}
+
+/// Shared clipboard policy interface implemented by Shell (`goat_core::stash::ClipboardSync`)
+/// or standalone Island (`LocalClipboardSync`).
+pub trait ClipboardPolicySync: Send + Sync {
+    fn state(&self) -> ClipboardPolicyState;
+    fn set_enabled(&self, enabled: bool) -> u64;
+    fn set_paused(&self, paused: bool) -> u64;
+    fn set_capture_private(&self, capture_private: bool) -> u64;
+    fn add_skip_app(&self, app: &str) -> u64;
+}
+
+/// Standalone fallback policy controller when `goat-island` runs without a Shell host.
+#[cfg(any(test, feature = "standalone"))]
+pub struct LocalClipboardSync {
+    inner: Mutex<ClipboardPolicyState>,
+}
+
+#[cfg(any(test, feature = "standalone"))]
+impl LocalClipboardSync {
+    pub fn shared(enabled: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(ClipboardPolicyState { enabled, ..ClipboardPolicyState::default() }),
+        })
+    }
+
+    fn mutate(&self, f: impl FnOnce(&mut ClipboardPolicyState) -> bool) -> u64 {
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if f(&mut s) {
+            s.revision = s.revision.wrapping_add(1).max(1);
+        }
+        s.revision
+    }
+}
+
+#[cfg(any(test, feature = "standalone"))]
+impl ClipboardPolicySync for LocalClipboardSync {
+    fn state(&self) -> ClipboardPolicyState {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set_enabled(&self, enabled: bool) -> u64 {
+        self.mutate(|s| {
+            if s.enabled == enabled {
+                return false;
+            }
+            s.enabled = enabled;
+            true
+        })
+    }
+
+    fn set_paused(&self, paused: bool) -> u64 {
+        self.mutate(|s| {
+            if s.paused == paused {
+                return false;
+            }
+            s.paused = paused;
+            true
+        })
+    }
+
+    fn set_capture_private(&self, capture_private: bool) -> u64 {
+        self.mutate(|s| {
+            if s.capture_private == capture_private {
+                return false;
+            }
+            s.capture_private = capture_private;
+            true
+        })
+    }
+
+    fn add_skip_app(&self, app: &str) -> u64 {
+        let trimmed = app.trim();
+        if trimmed.is_empty() {
+            return self.state().revision;
+        }
+        self.mutate(|s| {
+            if s.skip_apps.iter().any(|a| a.eq_ignore_ascii_case(trimmed)) {
+                return false;
+            }
+            s.skip_apps.push(trimmed.to_string());
+            true
+        })
+    }
+}
 
 /// What to do with a clipboard change: `None` to ignore it, otherwise
 /// whether it is private (a password manager or an app that opted out of
@@ -103,18 +211,28 @@ pub fn dib_from_bgra(w: u32, h: u32, bgra: &[u8]) -> Vec<u8> {
 
 /// A .bmp file (BITMAPFILEHEADER + `dib`) so WIC can decode a `CF_DIB`.
 pub fn bmp_from_dib(dib: &[u8]) -> Option<Vec<u8>> {
-    if dib.len() < DIB_HEADER {
+    if dib.len() < DIB_HEADER || dib.len() > MAX_IMAGE_BYTES {
         return None;
     }
     let u32_at = |at: usize| u32::from_le_bytes(dib[at..at + 4].try_into().unwrap_or_default());
     let header = u32_at(0) as usize;
+    if header < DIB_HEADER || header > dib.len() {
+        return None;
+    }
     let bits = u16::from_le_bytes([dib[14], dib[15]]) as u32;
     let compression = u32_at(16);
     let used = u32_at(32);
-    let palette = if used > 0 { used } else if bits <= 8 { 1 << bits } else { 0 } as usize * 4;
-    let masks = if compression == BI_BITFIELDS && header == DIB_HEADER { 12 } else { 0 };
-    let offset = BMP_FILE_HEADER + header + palette + masks;
-    let total = BMP_FILE_HEADER + dib.len();
+    let palette_entries = if used > 0 {
+        used.min(256)
+    } else if bits <= 8 {
+        1u32 << bits
+    } else {
+        0
+    };
+    let palette = (palette_entries as usize).checked_mul(4)?;
+    let masks = if compression == BI_BITFIELDS && header == DIB_HEADER { 12usize } else { 0 };
+    let offset = BMP_FILE_HEADER.checked_add(header)?.checked_add(palette)?.checked_add(masks)?;
+    let total = BMP_FILE_HEADER.checked_add(dib.len())?;
     let mut b = Vec::with_capacity(total);
     b.extend_from_slice(b"BM");
     b.extend_from_slice(&(total as u32).to_le_bytes());
@@ -291,18 +409,45 @@ pub fn read(hwnd: HWND, paused: bool, keep_private: bool, skip: &[String]) -> Op
     out
 }
 
-fn set(fmt: u32, data: &[u8]) -> Result<()> {
+struct GlobalGuard(Option<HGLOBAL>);
+impl GlobalGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for GlobalGuard {
+    fn drop(&mut self) {
+        if let Some(g) = self.0.take() {
+            unsafe {
+                let _ = GlobalFree(Some(g));
+            }
+        }
+    }
+}
+
+fn set_with(fmt: u32, data: &[u8], setter: impl FnOnce(u32, HANDLE) -> Result<()>) -> Result<()> {
     unsafe {
         let g = GlobalAlloc(GMEM_MOVEABLE, data.len().max(1))?;
+        let mut guard = GlobalGuard(Some(g));
         let p = GlobalLock(g) as *mut u8;
-        if !p.is_null() {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
-            let _ = GlobalUnlock(g);
+        if p.is_null() {
+            return Err(windows::core::Error::from_thread());
         }
+        if !data.is_empty() {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+        } else {
+            *p = 0;
+        }
+        let _ = GlobalUnlock(g);
         // On success the clipboard owns the memory.
-        SetClipboardData(fmt, Some(HANDLE(g.0)))?;
+        setter(fmt, HANDLE(g.0))?;
+        guard.disarm();
         Ok(())
     }
+}
+
+fn set(fmt: u32, data: &[u8]) -> Result<()> {
+    set_with(fmt, data, |f, h| unsafe { SetClipboardData(f, Some(h)).map(|_| ()) })
 }
 
 /// Desktop and taskbar windows: pasting there means nothing (or would
@@ -487,6 +632,32 @@ mod tests {
         assert_eq!(le32(&bmp, 2) as usize, bmp.len());
         assert_eq!(le32(&bmp, 10), 14 + 40, "pixels right after the header (32-bit, no palette)");
         assert!(bmp_from_dib(&[0; 10]).is_none(), "too short");
+    }
+
+    #[test]
+    fn set_with_frees_hglobal_on_clipboard_error() {
+        let mut leaked = HGLOBAL(std::ptr::null_mut());
+        let res = set_with(1, b"test", |_, h| {
+            leaked = HGLOBAL(h.0);
+            Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))
+        });
+        assert!(res.is_err());
+        assert!(!leaked.0.is_null());
+        unsafe {
+            assert_eq!(GlobalSize(leaked), 0);
+        }
+    }
+
+    #[test]
+    fn local_clipboard_sync_increments_revision_on_changes() {
+        let sync = LocalClipboardSync::shared(true);
+        let r0 = sync.state().revision;
+        assert_eq!(sync.set_enabled(true), r0);
+        let r1 = sync.set_paused(true);
+        assert!(r1 > r0 && sync.state().paused);
+        let r2 = sync.add_skip_app("Keepass.exe");
+        assert!(r2 > r1);
+        assert_eq!(sync.add_skip_app("keepass.exe"), r2);
     }
 }
 

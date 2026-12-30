@@ -6,6 +6,7 @@
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN;
 use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
 
+#[cfg(test)]
 use crate::controls::system::send_keys;
 
 /// Opens or closes Windows' panel.
@@ -26,6 +27,7 @@ fn is_panel_class(name: &str) -> bool {
 }
 
 /// Opens the panel, or closes it when it was open as the battery was pressed.
+#[cfg(test)]
 pub fn toggle(was_open: bool) {
     if let Some(keys) = keys_for(was_open, is_open()) {
         send_keys(&keys);
@@ -33,6 +35,7 @@ pub fn toggle(was_open: bool) {
 }
 
 /// The keys to send: none when the press already closed the panel.
+#[cfg(test)]
 fn keys_for(was_open: bool, open_now: bool) -> Option<[u16; 2]> {
     (!was_open || open_now).then_some(WIN_A)
 }

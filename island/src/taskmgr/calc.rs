@@ -152,6 +152,7 @@ fn engine_type(instance: &str) -> Option<&str> {
 
 /// Sum processes sharing an engine, then take the busiest engine.
 /// An idle engine gives zero. No usable counters gives None.
+#[cfg(test)]
 pub fn gpu_percent(instances: &[(String, f64)]) -> Option<f32> {
     engines_percent(instances, |_| true)
 }

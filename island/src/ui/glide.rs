@@ -13,6 +13,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::ui::tokens::MotionTokens;
+
 /// How stiff the spring is (per second). The glide is over in about 6.6 / this
 /// many seconds: 0.22 s here, quick enough not to feel slow.
 const OMEGA: f32 = 30.0;
@@ -31,7 +33,7 @@ const MAX_DT: f32 = 0.05;
 const FLICK_MS: u64 = 220;
 const KEEP_ON_MS: u64 = 140;
 const FAST_MS: u64 = 90;
-const TURN_PAUSE_MS: u64 = 250;
+const TURN_PAUSE_MS: u64 = MotionTokens::STANDARD.complex_ms as u64;
 
 /// Milliseconds since the first call (a clock for `wheel_pages`).
 pub fn now_ms() -> u64 {
@@ -61,6 +63,8 @@ pub struct Glide {
     last_page: u64,
     last_turn: u64,
     run: u32,
+    /// Reduced motion collapses spring motion to an immediate jump.
+    pub reduced_motion: bool,
 }
 
 impl Glide {
@@ -137,6 +141,11 @@ impl Glide {
 
     /// Moves on by `dt` seconds; the new position.
     pub fn step(&mut self, dt: f32) -> f32 {
+        if self.reduced_motion {
+            self.pos = self.target;
+            self.speed = 0.0;
+            return self.pos;
+        }
         let dt = dt.clamp(0.0, MAX_DT);
         let e = (-OMEGA * dt).exp();
         let from = self.pos - self.target;
@@ -385,5 +394,13 @@ mod tests {
         g.jump(40.0);
         assert!(!g.moving());
         assert_eq!(g.pos(), 40.0);
+    }
+
+    #[test]
+    fn reduced_motion_snaps_glide_immediately() {
+        let mut g = Glide { reduced_motion: true, ..Glide::default() };
+        g.wheel(-120, 100.0, 1000.0);
+        assert_eq!(g.step(0.001), 100.0);
+        assert!(!g.moving());
     }
 }

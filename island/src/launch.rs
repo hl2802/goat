@@ -1,10 +1,14 @@
 //! Only a manual relaunch or an explicit request should bring Settings forward.
 //! And at sign-in on energy saver, the screens are left to settle first.
 
+#[cfg(any(test, feature = "standalone"))]
 use std::time::{Duration, Instant};
 
+#[cfg(any(test, feature = "standalone"))]
 use windows::Win32::Graphics::Gdi::{DEVMODEW, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsW};
+#[cfg(any(test, feature = "standalone"))]
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+#[cfg(any(test, feature = "standalone"))]
 use windows::core::PCWSTR;
 
 pub const SIGN_IN: &str = "--startup";
@@ -14,17 +18,23 @@ pub const SIGN_IN: &str = "--startup";
 /// glass and the dock came up in the middle of it (#319). So the start waits
 /// until nothing has changed for `STILL`, but at least `LEAST` and never
 /// longer than `MOST`. Windows' own taskbar is there meanwhile.
+#[cfg(any(test, feature = "standalone"))]
 const LEAST: Duration = Duration::from_secs(15);
+#[cfg(any(test, feature = "standalone"))]
 const STILL: Duration = Duration::from_secs(6);
+#[cfg(any(test, feature = "standalone"))]
 const MOST: Duration = Duration::from_secs(45);
+#[cfg(any(test, feature = "standalone"))]
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 
+#[cfg(any(test, feature = "standalone"))]
 fn may_start(waited: Duration, unchanged: Duration) -> bool {
     waited >= MOST || (waited >= LEAST && unchanged >= STILL)
 }
 
 /// Waits as above when this is a start at sign-in on energy saver; anything
 /// else starts at once.
+#[cfg(any(test, feature = "standalone"))]
 pub fn let_screens_settle(args: &[String]) {
     if !args.iter().any(|a| a == SIGN_IN) || !on_energy_saver() {
         return;
@@ -41,12 +51,14 @@ pub fn let_screens_settle(args: &[String]) {
     crate::log::debug(&format!("start: on energy saver, waited {} s for the screens", start.elapsed().as_secs()));
 }
 
+#[cfg(any(test, feature = "standalone"))]
 fn on_energy_saver() -> bool {
     let mut s = SYSTEM_POWER_STATUS::default();
     unsafe { GetSystemPowerStatus(&mut s) }.is_ok() && s.SystemStatusFlag == 1
 }
 
 /// Every display output with its chip, state, and mode (size and rate).
+#[cfg(any(test, feature = "standalone"))]
 fn screens() -> Vec<(Vec<u16>, u32, [u32; 3])> {
     let mut out = Vec::new();
     for i in 0.. {
@@ -62,6 +74,7 @@ fn screens() -> Vec<(Vec<u16>, u32, [u32; 3])> {
     out
 }
 
+#[cfg(any(test, feature = "standalone"))]
 pub fn opens_settings(args: &[String], already_running: bool) -> bool {
     args.iter().any(|a| a == "--settings") || (already_running && !args.iter().any(|a| a == SIGN_IN))
 }

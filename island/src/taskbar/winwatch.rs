@@ -9,14 +9,14 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM, PROPE
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MENU, VK_TAB};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MENU, VK_TAB};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, DeregisterShellHookWindow, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EnumWindows, FindWindowExW, GA_ROOT,
     GW_OWNER, GWL_EXSTYLE, GWL_STYLE, WS_CAPTION, GetAncestor, GetClassNameW, GetForegroundWindow, GetPropW, GetWindow, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, MSGFLT_ALLOW, OBJID_WINDOW, PostMessageW,
-    IsIconic, IsZoomed, RegisterShellHookWindow, RegisterWindowMessageW, SC_RESTORE, SC_TASKLIST, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    IsIconic, IsZoomed, RegisterShellHookWindow, RegisterWindowMessageW, SC_RESTORE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindow,
     GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, SwitchToThisWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
 };
@@ -396,46 +396,12 @@ pub fn shell_panel_in_front() -> Option<ShellPanel> {
     panel_of_exe(&exe_path(pid)?)
 }
 
-/// Opens Windows' Search straight away, as Windows' own button does. Placed
-/// for Windows' hidden taskbar it would cover the dock; the dock moves it
-/// clear when it comes to the front (`lift_search`).
-pub fn open_search() {
-    crate::controls::system::send_keys(&[VK_LWIN.0, u16::from(b'S')]);
-}
-
 pub fn search_is_open() -> bool {
     shell_panel_in_front() == Some(ShellPanel::Search)
 }
 
-/// Closes Search, if the press on its button hasn't already (#132). Escape
-/// goes to it alone: nothing else is in front.
-pub fn close_search() {
-    if search_is_open() {
-        crate::controls::system::send_keys(&[VK_ESCAPE.0]);
-    }
-}
-
 pub fn start_is_open() -> bool {
     shell_panel_in_front() == Some(ShellPanel::Start)
-}
-
-/// Closes Start, if the press on its button hasn't already.
-pub fn close_start() {
-    if start_is_open() {
-        crate::controls::system::send_keys(&[VK_ESCAPE.0]);
-    }
-}
-
-/// Opens the Start menu with the Windows key, which other Start menus wait
-/// for too (#330). A program run as administrator or in fullscreen can keep
-/// that key from Windows (#209): with one in front, Explorer is asked instead.
-pub fn open_start() {
-    match super::explorer::explorer_main_tray().filter(|_| keeps_the_key(unsafe { GetForegroundWindow() })) {
-        Some(tray) => unsafe {
-            let _ = PostMessageW(Some(tray), WM_SYSCOMMAND, WPARAM(SC_TASKLIST as usize), LPARAM(0));
-        },
-        None => crate::controls::system::send_keys(&[VK_LWIN.0]),
-    }
 }
 
 /// Whether `front` is a fullscreen app covering its monitor (a maximised window
@@ -449,14 +415,6 @@ pub fn is_fullscreen_window(front: HWND) -> bool {
     let titled = unsafe { GetWindowLongPtrW(front, GWL_STYLE) } as u32 & WS_CAPTION.0 == WS_CAPTION.0;
     let ordinary = unsafe { IsZoomed(front) }.as_bool() && titled;
     !ordinary && crate::monitors::fills_its_screen(front)
-}
-
-/// Whether the Windows key may not get past `front`.
-fn keeps_the_key(front: HWND) -> bool {
-    if front.is_invalid() {
-        return false;
-    }
-    is_fullscreen_window(front) || is_administrators(front.0 as isize)
 }
 
 /// The program file of a window.

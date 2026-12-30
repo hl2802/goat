@@ -7,6 +7,7 @@
 
 use crate::layout::RectF;
 use crate::ui::hit::{HitRegion, drag_out};
+use crate::ui::tokens::{MotionTokens, TimedValue};
 
 /// The corners of a light that follows no drawn shape.
 const RADIUS: f32 = 9.0;
@@ -77,6 +78,8 @@ pub struct Hover {
     shapes: Vec<Shape>,
     /// The size of the island's drawing.
     area: RectF,
+    /// Time-based fade state aligned with `MotionTokens::hover_ms`.
+    fade: TimedValue,
 }
 
 impl Hover {
@@ -103,6 +106,13 @@ impl Hover {
         let want = self.pointer.and_then(|(x, y)| target(hits, &self.shapes, self.area, x, y));
         let changed = want != self.lit;
         self.lit = want;
+        let motion = MotionTokens::new(!animations_on());
+        self.fade.retarget(if want.is_some() { 1.0 } else { 0.0 }, motion.hover_ms);
+        if self.fade.is_running() {
+            let _ = self.fade.step(0.0);
+        } else {
+            let _ = self.fade.value();
+        }
         changed
     }
 

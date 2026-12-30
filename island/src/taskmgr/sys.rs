@@ -1,8 +1,11 @@
 //! Raw readers for the task manager sampler: processes, CPU, memory, GPU,
 //! disk, network, and names. Every reader fails soft (None / empty).
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
 use windows::Win32::Foundation::{
@@ -25,6 +28,155 @@ use windows::Win32::System::Threading::{
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use super::calc::{ProcId, ProcRaw};
+
+/// Pure-Rust machine metrics snapshot bridged from Shell's `ServiceHubs::metrics`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SharedMetricsSnapshot {
+    pub cpu_pct: f32,
+    pub mem_used_bytes: u64,
+    pub mem_total_bytes: u64,
+    pub gpu_pct: Option<f32>,
+    pub gpu_temp_c: Option<u32>,
+    pub npu_pct: Option<f32>,
+    pub disk_bps: u64,
+    pub net_bps: u64,
+}
+
+/// Optional shared metrics provider bridge (implemented by Shell over `ServiceHubs::metrics`,
+/// or `None` when Island runs standalone with local PDH/NT readers).
+pub trait MetricsProvider: Send + Sync {
+    /// Acquires an active subscription guard; dropping the guard decrements `subscriber_count`
+    /// and suspends shared polling when `subscriber_count == 0`.
+    fn subscribe(&self) -> Box<dyn Any + Send + Sync>;
+    /// Reads the latest shared machine metrics snapshot if available.
+    fn snapshot(&self) -> Option<SharedMetricsSnapshot>;
+}
+
+static SHARED_METRICS_PROVIDER: Mutex<Option<Arc<dyn MetricsProvider>>> = Mutex::new(None);
+
+/// Installs or clears the process-wide shared metrics provider bridge for `taskmgr::sys`.
+pub fn set_shared_metrics_provider(provider: Option<Arc<dyn MetricsProvider>>) {
+    *SHARED_METRICS_PROVIDER.lock().unwrap_or_else(|e| e.into_inner()) = provider;
+}
+
+pub fn shared_metrics_provider() -> Option<Arc<dyn MetricsProvider>> {
+    SHARED_METRICS_PROVIDER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Active/suspended metrics session that uses a shared `MetricsProvider` when present,
+/// falling back to local PDH/NT readers otherwise, and releasing PDH/subscription guards
+/// whenever suspended or closed (`subscriber_count == 0`).
+pub struct MetricsSession {
+    provider: Option<Arc<dyn MetricsProvider>>,
+    sub: Option<Box<dyn Any + Send + Sync>>,
+    active: bool,
+    pdh: Option<Pdh>,
+    prev_sys: Option<(u64, u64)>,
+    prev_net: Option<u64>,
+    prev_at: Option<Instant>,
+}
+
+impl MetricsSession {
+    pub fn new(provider: Option<Arc<dyn MetricsProvider>>) -> Self {
+        Self {
+            provider,
+            sub: None,
+            active: false,
+            pdh: None,
+            prev_sys: None,
+            prev_net: None,
+            prev_at: None,
+        }
+    }
+
+    pub fn from_shared() -> Self {
+        Self::new(shared_metrics_provider())
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn uses_shared_provider(&self) -> bool {
+        self.provider.is_some()
+    }
+
+    /// Activates or suspends the session; suspending drops the provider guard
+    /// (`subscriber_count -> 0`) and closes any local PDH query handle.
+    pub fn set_active(&mut self, active: bool) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        if active {
+            if let Some(p) = &self.provider {
+                self.sub = Some(p.subscribe());
+            } else {
+                self.pdh = Pdh::open();
+                if let Some(p) = &self.pdh {
+                    p.collect();
+                }
+                self.prev_sys = system_times();
+                self.prev_net = Some(net_octets());
+                self.prev_at = Some(Instant::now());
+            }
+        } else {
+            self.sub = None;
+            self.pdh = None;
+            self.prev_sys = None;
+            self.prev_net = None;
+            self.prev_at = None;
+        }
+    }
+
+    /// Samples machine metrics while active; returns `None` when suspended.
+    pub fn sample(&mut self) -> Option<SharedMetricsSnapshot> {
+        if !self.active {
+            return None;
+        }
+        if let Some(p) = &self.provider {
+            return p.snapshot();
+        }
+        let now = Instant::now();
+        let secs = self.prev_at.map_or(1.0, |t| now.saturating_duration_since(t).as_secs_f64().max(0.001));
+        self.prev_at = Some(now);
+
+        let sys_now = system_times();
+        let cpu_pct = match (self.prev_sys, sys_now) {
+            (Some(a), Some(b)) => system_cpu(a, b),
+            _ => 0.0,
+        };
+        self.prev_sys = sys_now;
+
+        let net_now = net_octets();
+        let net_bps = self.prev_net.map_or(0, |prev| (net_now.saturating_sub(prev) as f64 / secs) as u64);
+        self.prev_net = Some(net_now);
+
+        let (mem_used_bytes, mem_total_bytes) = memory();
+        let disk_bps = if let Some(pdh) = &self.pdh {
+            pdh.collect();
+            pdh.disk_bps()
+        } else {
+            0
+        };
+        Some(SharedMetricsSnapshot {
+            cpu_pct,
+            mem_used_bytes,
+            mem_total_bytes,
+            gpu_pct: None,
+            gpu_temp_c: None,
+            npu_pct: None,
+            disk_bps,
+            net_bps,
+        })
+    }
+}
+
+impl Drop for MetricsSession {
+    fn drop(&mut self) {
+        self.set_active(false);
+    }
+}
 
 /// The documented head of SYSTEM_PROCESS_INFORMATION. windows-rs hides the
 /// private working set and the times inside `Reserved1`.
@@ -448,5 +600,54 @@ mod tests {
         let name = |t: &str| first_string(&t.encode_utf16().collect::<Vec<u16>>());
         assert_eq!(name("Some App\0\08\u{18}\u{1}FileVer").as_deref(), Some("Some App"));
         assert_eq!((name("Other").as_deref(), name("\0x"), name("")), (Some("Other"), None, None));
+    }
+
+    #[test]
+    fn metrics_session_suspends_provider_and_falls_back_cleanly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockMetrics {
+            subs: Arc<AtomicUsize>,
+        }
+        struct Guard(Arc<AtomicUsize>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        impl MetricsProvider for MockMetrics {
+            fn subscribe(&self) -> Box<dyn Any + Send + Sync> {
+                self.subs.fetch_add(1, Ordering::SeqCst);
+                Box::new(Guard(Arc::clone(&self.subs)))
+            }
+            fn snapshot(&self) -> Option<SharedMetricsSnapshot> {
+                Some(SharedMetricsSnapshot { cpu_pct: 33.5, mem_used_bytes: 1024, mem_total_bytes: 4096, ..Default::default() })
+            }
+        }
+
+        let subs = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn MetricsProvider> = Arc::new(MockMetrics { subs: Arc::clone(&subs) });
+        let mut session = MetricsSession::new(Some(provider));
+        assert!(session.uses_shared_provider());
+        assert!(!session.is_active());
+        assert!(session.sample().is_none());
+        assert_eq!(subs.load(Ordering::SeqCst), 0);
+
+        session.set_active(true);
+        assert_eq!(subs.load(Ordering::SeqCst), 1);
+        assert_eq!(session.sample().unwrap().cpu_pct, 33.5);
+        assert!(session.pdh.is_none(), "shared provider avoids opening local PDH");
+
+        session.set_active(false);
+        assert_eq!(subs.load(Ordering::SeqCst), 0);
+        assert!(session.sample().is_none());
+
+        // Standalone fallback works without a shared provider.
+        let mut local = MetricsSession::new(None);
+        assert!(!local.uses_shared_provider());
+        local.set_active(true);
+        assert!(local.sample().is_some());
+        local.set_active(false);
+        assert!(local.pdh.is_none());
     }
 }

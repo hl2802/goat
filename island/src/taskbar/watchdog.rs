@@ -2,14 +2,20 @@
 //! waits for the main process to end and, if Windows' taskbar is still
 //! hidden (the marker file exists), restores it. It holds no windows.
 
+#[cfg(any(test, feature = "standalone"))]
 use windows::Win32::Foundation::CloseHandle;
+#[cfg(any(test, feature = "standalone"))]
 use windows::Win32::System::Threading::{INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+#[cfg(any(test, feature = "standalone"))]
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
 
+#[cfg(any(test, feature = "standalone"))]
 use super::explorer;
+#[cfg(any(test, feature = "standalone"))]
 use crate::log;
 
 /// The pid after `--watchdog`, when this run is a watchdog.
+#[cfg(any(test, feature = "standalone"))]
 pub fn watchdog_pid(args: &[String]) -> Option<u32> {
     let i = args.iter().position(|a| a == "--watchdog")?;
     args.get(i + 1)?.parse().ok()
@@ -41,6 +47,7 @@ pub fn spawn() -> Result<Watchdog, String> {
 
 /// Watchdog mode: wait for `pid` to end, then restore Windows' taskbar if
 /// it was left hidden.
+#[cfg(any(test, feature = "standalone"))]
 pub fn run(pid: u32) {
     unsafe {
         match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
@@ -62,6 +69,7 @@ pub fn run(pid: u32) {
 /// Whether to give Windows' taskbar back once goat has stopped. Not
 /// while Windows shuts down or signs out: the next start takes over a taskbar
 /// still hidden, instead of showing it and hiding it again (a blink, #21).
+#[cfg(any(test, feature = "standalone"))]
 fn should_restore(hidden: bool, shutting_down: bool) -> bool {
     hidden && !shutting_down
 }

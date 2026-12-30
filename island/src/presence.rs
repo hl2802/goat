@@ -46,6 +46,7 @@ pub fn should_pin_lyrics(presence: Presence, live: bool, has_lyrics: bool, pinne
 
 /// The size the island takes while closed; `live` is whether something
 /// (music) is going on, and `music_line` keeps the thin line through it.
+#[cfg(test)]
 pub fn rest_size(presence: Presence, live: bool, idle: Idle, music_line: bool, music_title: bool) -> SizeClass {
     rest_size_for(presence, live, idle, music_line, music_title, false)
 }

@@ -132,6 +132,7 @@ impl TrayHost {
     }
 
     /// Takes the window down and ends the thread.
+    #[cfg(test)]
     pub fn stop(self) {
         drop(self);
     }

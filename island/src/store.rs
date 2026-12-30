@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 
 use windows::ApplicationModel::{StartupTask, StartupTaskState};
 use windows::Storage::ApplicationData;
+#[cfg(any(test, feature = "standalone"))]
 use windows::Win32::System::Recovery::{RESTART_NO_CRASH, RESTART_NO_HANG, RESTART_NO_REBOOT, RegisterApplicationRestart};
 use windows::core::{HSTRING, Result};
 
@@ -49,6 +50,7 @@ fn set_startup(on: bool) -> Result<()> {
 }
 
 /// The Store closes the app to update it; this opens it again afterwards.
+#[cfg(any(test, feature = "standalone"))]
 pub fn come_back_after_updates() {
     if !STORE {
         return;

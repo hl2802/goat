@@ -23,6 +23,8 @@ rrule = "0.14.0"
 [features]
 # The copy for the Microsoft Store (src/store.rs, scripts/store.ps1).
 store = []
+# Standalone Island-only mode (dock, previews, setup, autostart, rating, updater).
+standalone = []
 
 
 

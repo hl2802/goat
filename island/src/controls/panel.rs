@@ -316,6 +316,7 @@ const VOLUME_CARD_H: f32 = CARD_PAD + CARD_ICON + ROW_GAP + BAR_H + ROW_GAP + CH
 /// The same with little under the output, for an island a bit lower.
 const VOLUME_CARD_LOW_H: f32 = VOLUME_CARD_H - 6.0;
 /// The brightness card's: icon and heading over its slider.
+#[cfg(test)]
 const BRIGHTNESS_BODY_H: f32 = CARD_ICON + ROW_GAP + BAR_H;
 /// The least the brightness card needs, drawn close together (see `spread`).
 const BRIGHTNESS_MIN_H: f32 = CARD_ICON + BAR_H + 9.0;

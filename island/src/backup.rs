@@ -299,10 +299,6 @@ fn put_shell(shell_dir: &Path, s: &ShellBackup) -> io::Result<()> {
     Ok(())
 }
 
-fn put(dir: &Path, b: &Backup) -> io::Result<()> {
-    put_mode(dir, b, crate::is_goat_island())
-}
-
 fn put_mode(dir: &Path, b: &Backup, combined: bool) -> io::Result<()> {
     let settings = settings_for(dir, &b.settings)?;
     kept::save(&dir.join(NOTES), &b.notes)?;

@@ -1,8 +1,11 @@
 //! The Notifications tab: what Windows' notification centre holds, grouped
 //! by app. Click opens the app, × dismisses (in Windows too).
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use super::NotifProvider;
 use super::windows_settings::{self, Allowed};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -159,6 +162,9 @@ pub struct NotifPanel {
     store: NotifStore,
     access: Access,
     listener: Option<Listener>,
+    provider: Option<Arc<dyn NotifProvider>>,
+    provider_sub: Option<Box<dyn Any + Send + Sync>>,
+    _provider_hook: Option<Box<dyn Any + Send + Sync>>,
     primed: bool,
     /// New notifications since the tab was last open.
     unread: usize,
@@ -180,14 +186,39 @@ pub struct NotifPanel {
 
 impl NotifPanel {
     pub fn new(ctx_tx: &crate::events::EventSender) -> Self {
+        Self::with_provider(ctx_tx, None)
+    }
+
+    pub fn with_provider(ctx_tx: &crate::events::EventSender, provider: Option<Arc<dyn NotifProvider>>) -> Self {
         let identity = has_package_identity();
-        if identity {
+        if identity || provider.is_some() {
             crate::ui::app_icons::start(ctx_tx.clone());
         }
+        let (access, listener, provider_sub, provider_hook) = if let Some(p) = &provider {
+            let access = match p.access_granted() {
+                Some(true) => Access::Allowed,
+                Some(false) => Access::Denied,
+                None => Access::Waiting,
+            };
+            let sub = Some(p.subscribe());
+            let tx = ctx_tx.clone();
+            let hook = p.on_update(Arc::new(move |items| tx.send(AppEvent::Notifications(items))));
+            if let Some(initial) = p.snapshot() {
+                ctx_tx.send(AppEvent::Notifications(initial));
+            }
+            (access, None, sub, hook)
+        } else {
+            let access = if identity { Access::Waiting } else { Access::NoIdentity };
+            let listener = identity.then(|| Listener::start(ctx_tx.clone()));
+            (access, listener, None, None)
+        };
         NotifPanel {
             store: NotifStore::default(),
-            access: if identity { Access::Waiting } else { Access::NoIdentity },
-            listener: identity.then(|| Listener::start(ctx_tx.clone())),
+            access,
+            listener,
+            provider,
+            provider_sub,
+            _provider_hook: provider_hook,
             primed: false,
             unread: 0,
             is_open: false,
@@ -292,7 +323,9 @@ impl NotifPanel {
     fn dismiss(&mut self, id: u32) {
         self.store.remove(id);
         self.dismissed.mark(id, tick_ms());
-        if let Some(l) = &self.listener {
+        if let Some(p) = &self.provider {
+            p.dismiss(id);
+        } else if let Some(l) = &self.listener {
             l.dismiss(id);
         }
     }
@@ -401,6 +434,11 @@ impl Panel for NotifPanel {
     fn on_open(&mut self, _ctx: &mut Ctx) {
         self.is_open = true;
         self.unread = 0;
+        if let Some(p) = &self.provider
+            && self.provider_sub.is_none()
+        {
+            self.provider_sub = Some(p.subscribe());
+        }
         self.refresh_dnd();
     }
 
@@ -469,7 +507,9 @@ impl Panel for NotifPanel {
                 let target = !self.dnd;
                 self.dnd = target;
                 self.dnd_pending = Some((target, tick_ms()));
-                if let Some(l) = &self.listener {
+                if let Some(p) = &self.provider {
+                    p.set_dnd(target);
+                } else if let Some(l) = &self.listener {
                     l.set_dnd(target);
                 } else {
                     crate::net::spawn("dnd-toggle", move || {
@@ -489,7 +529,9 @@ impl Panel for NotifPanel {
                 let ids = self.store.clear();
                 self.dismissed.mark_all(ids.iter().copied(), tick_ms());
                 self.unread = 0;
-                if let Some(l) = &self.listener {
+                if let Some(p) = &self.provider {
+                    p.dismiss_all(ids);
+                } else if let Some(l) = &self.listener {
                     l.dismiss_all(ids);
                 }
             }
@@ -527,7 +569,15 @@ impl Panel for NotifPanel {
     }
 
     fn on_visibility(&mut self, visible: bool) {
-        if let Some(l) = &self.listener {
+        if let Some(p) = &self.provider {
+            if visible {
+                if self.provider_sub.is_none() {
+                    self.provider_sub = Some(p.subscribe());
+                }
+            } else {
+                self.provider_sub = None;
+            }
+        } else if let Some(l) = &self.listener {
             l.set_active(visible);
         }
     }
@@ -611,6 +661,9 @@ mod tests {
             store: NotifStore::default(),
             access: Access::Allowed,
             listener: None,
+            provider: None,
+            provider_sub: None,
+            _provider_hook: None,
             primed: true,
             unread: 0,
             is_open: false,
@@ -780,6 +833,68 @@ mod tests {
         assert!(matches!(layout_dnd_button(110.0, 380.0, 0.0, HEAD_H, 80.0), DndButton::Full(_)));
         assert!(matches!(layout_dnd_button(110.0, 170.0, 0.0, HEAD_H, 80.0), DndButton::Compact(_)));
         assert_eq!(layout_dnd_button(110.0, 125.0, 0.0, HEAD_H, 80.0), DndButton::Hidden);
+    }
+
+    #[test]
+    fn shared_provider_suspends_on_hide_and_routes_dismiss() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockNotifProvider {
+            subs: Arc<AtomicUsize>,
+            dismissed: Arc<Mutex<Vec<u32>>>,
+        }
+        struct MockGuard(Arc<AtomicUsize>);
+        impl Drop for MockGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        impl NotifProvider for MockNotifProvider {
+            fn subscribe(&self) -> Box<dyn Any + Send + Sync> {
+                self.subs.fetch_add(1, Ordering::SeqCst);
+                Box::new(MockGuard(Arc::clone(&self.subs)))
+            }
+            fn on_update(&self, _cb: Arc<dyn Fn(Vec<NotifItem>) + Send + Sync>) -> Option<Box<dyn Any + Send + Sync>> {
+                None
+            }
+            fn access_granted(&self) -> Option<bool> {
+                Some(true)
+            }
+            fn snapshot(&self) -> Option<Vec<NotifItem>> {
+                Some(vec![n(7, "Mail")])
+            }
+            fn dismiss(&self, id: u32) {
+                self.dismissed.lock().unwrap().push(id);
+            }
+            fn dismiss_all(&self, ids: Vec<u32>) {
+                self.dismissed.lock().unwrap().extend(ids);
+            }
+            fn set_dnd(&self, _on: bool) {}
+        }
+
+        let subs = Arc::new(AtomicUsize::new(0));
+        let dismissed = Arc::new(Mutex::new(Vec::new()));
+        let provider: Arc<dyn NotifProvider> = Arc::new(MockNotifProvider {
+            subs: Arc::clone(&subs),
+            dismissed: Arc::clone(&dismissed),
+        });
+        let (tx, _rx) = crate::events::EventSender::new(Default::default());
+        let mut panel = NotifPanel::with_provider(&tx, Some(provider));
+        assert!(panel.listener.is_none());
+        assert_eq!(subs.load(Ordering::SeqCst), 1);
+
+        panel.on_visibility(false);
+        assert_eq!(subs.load(Ordering::SeqCst), 0);
+
+        panel.on_visibility(true);
+        assert_eq!(subs.load(Ordering::SeqCst), 1);
+
+        panel.dismiss(42);
+        assert_eq!(*dismissed.lock().unwrap(), vec![42]);
+
+        drop(panel);
+        assert_eq!(subs.load(Ordering::SeqCst), 0);
     }
 
     #[test]

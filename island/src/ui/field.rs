@@ -208,6 +208,10 @@ impl Field {
             p.text(text, r, &st);
         }
         if self.active() {
+            let tokens = p.tokens();
+            if tokens.high_contrast {
+                p.focus_ring(r, tokens.radius_sm);
+            }
             // A drawn caret, centred in the box (a typed "|" sits low).
             let x = if ltr_in_rtl { r.x - 1.0 } else { caret_x(r.x, r.w, tw) };
             let caret = RectF { x, y: r.y + (r.h - CARET_H) / 2.0, w: 1.5, h: CARET_H };

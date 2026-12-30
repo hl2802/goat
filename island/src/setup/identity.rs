@@ -3,8 +3,11 @@ use crate::i18n::trf;
 #[cfg(test)]
 use windows::core::{PCWSTR, w};
 
+#[cfg(test)]
 const NAME: &str = "goat.Personal";
+#[cfg(test)]
 const PUBLISHER: &str = "CN=goat Dev";
+#[cfg(test)]
 const VERSION: (u16, u16, u16, u16) = (1, 0, 2, 0);
 /// Part of the certificate's subject.
 #[cfg(test)]
@@ -28,8 +31,8 @@ pub fn belonging(program: &[u8], app: bool) -> std::result::Result<Vec<u8>, Stri
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
-    Done,
     /// The administrator's question was answered with No.
+    #[cfg(test)]
     Declined,
     Failed(String),
 }

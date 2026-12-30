@@ -95,7 +95,8 @@ fn installed_page(done: std::result::Result<Option<Outcome>, String>) -> Page {
     let later = |why: &str| format!("{how}\n\n{}", trf("Notifications aren't set up: {}. You can do it later in the Notifications tab.", &[&why]));
     let running = || tr("goat is running").to_string();
     match done {
-        Ok(None | Some(Outcome::Done)) => Page::Done(running(), how.into()),
+        Ok(None) => Page::Done(running(), how.into()),
+        #[cfg(test)]
         Ok(Some(Outcome::Declined)) => Page::Done(running(), later(tr("permission wasn't given"))),
         Ok(Some(Outcome::Failed(e))) => Page::Done(running(), later(e.trim().trim_end_matches('.'))),
         Err(e) => Page::Trouble(e),

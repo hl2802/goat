@@ -28,6 +28,85 @@ pub fn next_retry_ms(attempt: u32) -> Option<u32> {
     (attempt < MAX_RETRY_ATTEMPTS).then(|| BASE_RETRY_MS.saturating_mul(1u32 << attempt))
 }
 
+/// Next step after a GPU device-loss event or failed recovery attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryAction {
+    Retry { delay_ms: u32, attempt: u32 },
+    ReleaseTakeover,
+}
+
+/// Pure state machine coordinating shared GPU device-loss recovery, bounded
+/// exponential backoff (500..8000 ms across up to 5 attempts), and safe
+/// takeover release on exhaustion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuRecoveryState {
+    pub generation: u64,
+    pub attempt: u32,
+    pub degraded: bool,
+    lost: bool,
+}
+
+impl Default for GpuRecoveryState {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+impl GpuRecoveryState {
+    pub const fn new(generation: u64) -> Self {
+        Self { generation, attempt: 0, degraded: false, lost: false }
+    }
+
+    pub const fn is_lost(&self) -> bool {
+        self.lost
+    }
+
+    /// Records a device-lost notification, deduplicating concurrent or repeated
+    /// notifications while recovery is already active or degraded.
+    pub fn on_device_lost(&mut self) -> Option<RecoveryAction> {
+        if self.degraded || self.lost {
+            return None;
+        }
+        self.lost = true;
+        self.attempt = 0;
+        match next_retry_ms(self.attempt) {
+            Some(delay_ms) => Some(RecoveryAction::Retry { delay_ms, attempt: self.attempt }),
+            None => {
+                self.degraded = true;
+                self.lost = false;
+                Some(RecoveryAction::ReleaseTakeover)
+            }
+        }
+    }
+
+    /// Applies a recovered shared D3D11 device generation. Returns `true` when
+    /// the generation advances or an active lost/degraded state is cleared.
+    pub fn on_recovered(&mut self, generation: u64) -> bool {
+        if generation < self.generation || (generation == self.generation && !self.lost && !self.degraded) {
+            return false;
+        }
+        self.generation = generation;
+        self.attempt = 0;
+        self.lost = false;
+        self.degraded = false;
+        true
+    }
+
+    /// Advances the retry counter after a failed recovery attempt, returning
+    /// the next backoff delay or `RecoveryAction::ReleaseTakeover` on exhaustion.
+    pub fn on_retry_failed(&mut self) -> RecoveryAction {
+        self.attempt = self.attempt.saturating_add(1);
+        match next_retry_ms(self.attempt) {
+            Some(delay_ms) => RecoveryAction::Retry { delay_ms, attempt: self.attempt },
+            None => {
+                self.degraded = true;
+                self.lost = false;
+                RecoveryAction::ReleaseTakeover
+            }
+        }
+    }
+}
+
 /// Tells `hwnd` from now on.
 pub fn tell(hwnd: HWND) {
     TARGET.store(hwnd.0 as isize, Ordering::Relaxed);
@@ -82,5 +161,35 @@ mod tests {
         assert_eq!(next_retry_ms(4), Some(8000));
         assert_eq!(next_retry_ms(5), None);
         assert_eq!(next_retry_ms(99), None);
+    }
+
+    #[test]
+    fn gpu_recovery_state_deduplicates_recovers_mid_backoff_and_releases_on_exhaustion() {
+        let mut s = GpuRecoveryState::new(1);
+        assert!(!s.is_lost() && !s.degraded && s.generation == 1);
+
+        // Concurrent/repeated device-lost events are deduplicated.
+        assert_eq!(s.on_device_lost(), Some(RecoveryAction::Retry { delay_ms: 500, attempt: 0 }));
+        assert!(s.is_lost());
+        assert_eq!(s.on_device_lost(), None);
+
+        // Backoff progresses 1000 -> 2000 -> recovery mid-backoff resets attempt & bumps generation.
+        assert_eq!(s.on_retry_failed(), RecoveryAction::Retry { delay_ms: 1000, attempt: 1 });
+        assert_eq!(s.on_retry_failed(), RecoveryAction::Retry { delay_ms: 2000, attempt: 2 });
+        assert!(s.on_recovered(2));
+        assert_eq!((s.generation, s.attempt, s.is_lost(), s.degraded), (2, 0, false, false));
+        // Same-generation healthy re-notification is a no-op; stale generation is ignored.
+        assert!(!s.on_recovered(2));
+        assert!(!s.on_recovered(1));
+
+        // Exhaustion after 5 attempts degrades and requests takeover release.
+        assert_eq!(s.on_device_lost(), Some(RecoveryAction::Retry { delay_ms: 500, attempt: 0 }));
+        assert_eq!(s.on_retry_failed(), RecoveryAction::Retry { delay_ms: 1000, attempt: 1 });
+        assert_eq!(s.on_retry_failed(), RecoveryAction::Retry { delay_ms: 2000, attempt: 2 });
+        assert_eq!(s.on_retry_failed(), RecoveryAction::Retry { delay_ms: 4000, attempt: 3 });
+        assert_eq!(s.on_retry_failed(), RecoveryAction::Retry { delay_ms: 8000, attempt: 4 });
+        assert_eq!(s.on_retry_failed(), RecoveryAction::ReleaseTakeover);
+        assert!(s.degraded && !s.is_lost());
+        assert_eq!(s.on_device_lost(), None);
     }
 }

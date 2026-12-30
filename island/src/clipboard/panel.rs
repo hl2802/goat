@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::HWND;
@@ -14,7 +15,7 @@ use super::dragout::{self, DragPayload};
 use super::imaging;
 use crate::i18n::{tr, trf};
 use super::store::{ClipItem, ClipKind, ClipStore, MAX_IMAGE_BYTES, MAX_IMAGE_DIR_BYTES, accept_text, classify_text, prune_images};
-use super::watch::{self, Captured, Payload};
+use super::watch::{self, Captured, ClipboardPolicyState, ClipboardPolicySync, Payload};
 use crate::config::Rgba;
 use crate::events::AppEvent;
 use crate::layout::RectF;
@@ -141,11 +142,15 @@ pub struct ClipPanel {
     max_items: usize,
     /// When the bin was clicked once; a second click soon after clears.
     clear_armed: Option<u64>,
+    sync: Option<Arc<dyn ClipboardPolicySync>>,
+    on_sync_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    last_cfg_enabled: Option<bool>,
+    last_cfg_capture_private: Option<bool>,
 }
 
 impl ClipPanel {
     pub fn new() -> Self {
-        let max = crate::config::ClipboardCfg::default().max_items;
+        let max = crate::config::ClipboardCfg::default().clamped_max_items();
         let store = ClipStore::load(&dir().join("history.json"), max);
         let next_id = store.items.iter().map(|i| i.id).max().unwrap_or(0) + 1;
         ClipPanel {
@@ -160,6 +165,126 @@ impl ClipPanel {
             last_save: 0,
             max_items: max,
             clear_armed: None,
+            sync: None,
+            on_sync_change: None,
+            last_cfg_enabled: None,
+            last_cfg_capture_private: None,
+        }
+    }
+
+    pub fn with_sync(sync: Arc<dyn ClipboardPolicySync>) -> Self {
+        let mut panel = Self::new();
+        panel.attach_sync(sync);
+        panel
+    }
+
+    /// Attaches a shared `ClipboardPolicySync` handle and immediately aligns local pause/enabled state.
+    pub fn attach_sync(&mut self, sync: Arc<dyn ClipboardPolicySync>) {
+        let st = sync.state();
+        self.paused = st.paused;
+        self.last_cfg_enabled = Some(st.enabled);
+        self.last_cfg_capture_private = Some(st.capture_private);
+        self.sync = Some(sync);
+    }
+
+    /// Registers a callback invoked when `ClipPanel` mutates shared clipboard policy (e.g. pause or skip-app).
+    pub fn set_sync_notifier(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.on_sync_change = Some(cb);
+    }
+
+    /// Pulls pause/enabled changes made externally (e.g. by Shell) and returns whether local pause changed.
+    #[cfg(test)]
+    pub fn sync_from_policy(&mut self) -> bool {
+        let Some(sync) = &self.sync else {
+            return false;
+        };
+        let st = sync.state();
+        let changed = self.paused != st.paused;
+        self.paused = st.paused;
+        self.last_cfg_enabled = Some(st.enabled);
+        self.last_cfg_capture_private = Some(st.capture_private);
+        changed
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.sync.as_ref().map_or(self.paused, |s| s.state().paused)
+    }
+
+    #[cfg(test)]
+    pub fn capture_allowed(&self, cfg_enabled: bool) -> bool {
+        match &self.sync {
+            Some(sync) => {
+                let st = sync.state();
+                st.enabled && !st.paused
+            }
+            None => cfg_enabled && !self.paused,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn sync_revision(&self) -> u64 {
+        self.sync.as_ref().map_or(0, |s| s.state().revision)
+    }
+
+    pub fn set_paused_synced(&mut self, paused: bool) {
+        self.paused = paused;
+        if let Some(sync) = &self.sync {
+            sync.set_paused(paused);
+        }
+        self.notify_sync_change();
+    }
+
+    fn notify_sync_change(&self) {
+        if let Some(cb) = &self.on_sync_change {
+            cb();
+        }
+    }
+
+    fn effective_policy(&self, cfg: &crate::config::ClipboardCfg) -> ClipboardPolicyState {
+        match &self.sync {
+            Some(sync) => {
+                let mut st = sync.state();
+                if st.skip_apps.is_empty() && !cfg.skip_apps.is_empty() {
+                    st.skip_apps = cfg.normalized_skip_apps();
+                }
+                st
+            }
+            None => ClipboardPolicyState {
+                enabled: cfg.enabled,
+                paused: self.paused,
+                capture_private: cfg.capture_private,
+                revision: 0,
+                skip_apps: cfg.normalized_skip_apps(),
+            },
+        }
+    }
+
+    /// Reconciles `ClipboardCfg` updates into `ClipPanel` and any attached `ClipboardPolicySync`.
+    pub fn apply_config(&mut self, cfg: &crate::config::ClipboardCfg) {
+        let clamped = cfg.clamped_max_items();
+        if self.max_items != clamped {
+            self.max_items = clamped;
+            let dropped = self.store.set_max(self.max_items);
+            self.delete_files(dropped);
+        }
+        if let Some(sync) = &self.sync {
+            let mut changed = false;
+            if self.last_cfg_enabled != Some(cfg.enabled) {
+                self.last_cfg_enabled = Some(cfg.enabled);
+                sync.set_enabled(cfg.enabled);
+                changed = true;
+            }
+            if self.last_cfg_capture_private != Some(cfg.capture_private) {
+                self.last_cfg_capture_private = Some(cfg.capture_private);
+                sync.set_capture_private(cfg.capture_private);
+                changed = true;
+            }
+            for app in cfg.normalized_skip_apps() {
+                sync.add_skip_app(&app);
+            }
+            if changed {
+                self.notify_sync_change();
+            }
         }
     }
 
@@ -354,7 +479,8 @@ impl ClipPanel {
         };
         hits.push(HitRegion { rect: clear, action: Action::Clip(ClipAction::ClearUnpinned), drag: false });
         let pause = RectF { x: clear.x - 26.0, w: 24.0, ..clear };
-        let (g, c) = if self.paused { (GLYPH_RECORD, theme.accent) } else { (GLYPH_PAUSE, theme.subtext) };
+        let paused = self.is_paused();
+        let (g, c) = if paused { (GLYPH_RECORD, theme.accent) } else { (GLYPH_PAUSE, theme.subtext) };
         p.icon(g, pause, 12.0, c);
         hits.push(HitRegion { rect: pause, action: Action::Clip(ClipAction::TogglePause), drag: false });
         let search = RectF { x: pause.x - 6.0 - SEARCH_W, y: r.y, w: SEARCH_W, h: r.h };
@@ -363,7 +489,7 @@ impl ClipPanel {
         let field = RectF { x: search.x + 26.0, w: search.w - 32.0, ..search };
         self.search.draw(p, field, tr("Search"), 12.0);
         hits.push(HitRegion { rect: search, action: Action::Clip(ClipAction::FocusSearch), drag: false });
-        if self.paused {
+        if paused {
             let note = RectF { x: x + 6.0, w: search.x - x - 12.0, ..r };
             p.text(tr("Paused"), note, &TextStyle { size: 11.0, weight: 600, color: theme.accent, ..TextStyle::default() });
         }
@@ -525,6 +651,10 @@ impl Panel for ClipPanel {
                 if let Err(e) = crate::settings::edit::save_key("clipboard", "skip_apps", &crate::settings::edit::toml_array(&skip)) {
                     log::debug(&format!("clipboard: {e}"));
                 }
+                if let Some(sync) = &self.sync {
+                    sync.add_skip_app(&app);
+                    self.notify_sync_change();
+                }
                 // Its copies that aren't pinned go too.
                 let gone: Vec<u64> = self.store.items.iter().filter(|i| !i.pinned && i.app.as_deref() == Some(&app)).map(|i| i.id).collect();
                 for id in gone {
@@ -559,22 +689,43 @@ impl Panel for ClipPanel {
                 self.dirty = true;
                 self.save(true);
             }
-            ClipAction::TogglePause => self.paused = !self.paused,
+            ClipAction::TogglePause => {
+                let next = !self.is_paused();
+                self.set_paused_synced(next);
+            }
             ClipAction::DragStart(id) => self.drag_out(*id),
         }
         true
     }
 
     fn on_event(&mut self, e: &AppEvent, ctx: &mut Ctx) -> bool {
-        if crate::is_trial() || !matches!(e, AppEvent::ClipboardChanged) || !ctx.cfg.clipboard.enabled {
+        if matches!(e, AppEvent::ConfigChanged) {
+            self.apply_config(&ctx.cfg.clipboard);
+            return true;
+        }
+        if crate::is_trial() || !matches!(e, AppEvent::ClipboardChanged) {
             return false;
         }
-        if self.max_items != ctx.cfg.clipboard.max_items {
-            self.max_items = ctx.cfg.clipboard.max_items;
-            self.store.set_max(self.max_items);
+        let clamped = ctx.cfg.clipboard.clamped_max_items();
+        if self.max_items != clamped {
+            self.max_items = clamped;
+            let dropped = self.store.set_max(self.max_items);
+            self.delete_files(dropped);
         }
-        match watch::read(ctx.hwnd, self.paused, ctx.cfg.clipboard.capture_private, &ctx.cfg.clipboard.skip_apps) {
+        let policy = self.effective_policy(&ctx.cfg.clipboard);
+        self.paused = policy.paused;
+        if !policy.enabled || policy.paused {
+            return false;
+        }
+        match watch::read(ctx.hwnd, policy.paused, policy.capture_private, &policy.skip_apps) {
             Some((c, private, app)) => {
+                // Drop stale captures if policy changed or paused while reading.
+                if let Some(sync) = &self.sync {
+                    let latest = sync.state();
+                    if !latest.enabled || latest.paused || latest.revision != policy.revision {
+                        return false;
+                    }
+                }
                 self.capture(c, private, app, ctx.dev);
                 true
             }
@@ -661,6 +812,43 @@ mod tests {
         assert_eq!(link_host("https://www.example.com/a/b?c"), "example.com");
         assert_eq!(link_host("http://x.y:8080"), "x.y:8080");
         assert_eq!(link_host("https://sub.site.io"), "sub.site.io");
+    }
+
+    #[test]
+    fn panel_syncs_bidirectionally_with_clipboard_policy_sync() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sync = super::super::watch::LocalClipboardSync::shared(true);
+        let mut panel = ClipPanel::with_sync(sync.clone());
+        let notified = Arc::new(AtomicUsize::new(0));
+        let notified_cb = notified.clone();
+        panel.set_sync_notifier(Arc::new(move || {
+            notified_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        assert!(panel.capture_allowed(true));
+        assert!(!panel.is_paused());
+
+        // Island pausing updates shared policy and notifies host.
+        panel.set_paused_synced(true);
+        assert!(sync.state().paused);
+        assert!(panel.is_paused());
+        assert!(!panel.capture_allowed(true));
+        assert_eq!(notified.load(Ordering::SeqCst), 1);
+
+        // External (Shell) unpausing & disabling updates panel on sync_from_policy.
+        sync.set_paused(false);
+        sync.set_enabled(false);
+        assert!(panel.sync_from_policy());
+        assert!(!panel.is_paused());
+        assert!(!panel.capture_allowed(true));
+
+        // Config change in Island re-enables shared policy and notifies host.
+        let mut cfg = crate::config::ClipboardCfg::default();
+        cfg.enabled = true;
+        panel.apply_config(&cfg);
+        assert!(sync.state().enabled);
+        assert!(panel.capture_allowed(false));
+        assert_eq!(notified.load(Ordering::SeqCst), 2);
     }
 
     #[test]

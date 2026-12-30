@@ -119,18 +119,11 @@ pub fn hairline(p: &mut Painter, x: f32, y: f32, w: f32) {
     p.round_rect(RectF { x, y, w, h: 1.0 }, 0.0, faint(0x10));
 }
 
-/// A page's icon: its glyph in white on its own colour.
-pub fn tile(p: &mut Painter, r: RectF, colour: Rgba, glyph: char) {
-    let radius = r.h * 0.3;
-    p.round_rect(r, radius, colour);
-    p.sheen(r, radius, WHITE, 0x40);
-    p.icon(glyph, r, r.h * 0.54, WHITE);
-}
-
 pub const SWITCH_W: f32 = 40.0;
 const SWITCH_H: f32 = 20.0;
 
 /// An on/off switch with its right edge at `right`; returns its rect.
+#[cfg(any(test, feature = "standalone"))]
 pub fn switch(p: &mut Painter, right: f32, cy: f32, on: bool) -> RectF {
     switch_as(p, right, cy, on, Look::Idle)
 }
@@ -162,6 +155,7 @@ fn fade(c: Rgba, t: f32) -> Rgba {
 }
 
 /// The same, looking as `look` says.
+#[cfg(any(test, feature = "standalone"))]
 pub fn switch_as(p: &mut Painter, right: f32, cy: f32, on: bool, look: Look) -> RectF {
     switch_at(p, right, cy, if on { 1.0 } else { 0.0 }, look)
 }

@@ -21,6 +21,7 @@ pub struct RenderDevice {
     pub dwrite: IDWriteFactory,
     pub compositor: Compositor,
     pub graphics: CompositionGraphicsDevice,
+    pub generation: u64,
 }
 
 /// Whether a new graphics device can be made now (a driver that restarts
@@ -54,18 +55,22 @@ fn create_d3d() -> Result<ID3D11Device> {
 
 impl RenderDevice {
     /// Needs a DispatcherQueue on the current thread (created in `main`).
+    #[cfg(any(test, feature = "standalone"))]
     pub fn new() -> Result<Self> {
-        Self::with_device(create_d3d()?)
+        Self::with_device(create_d3d()?, 1)
     }
 
-    pub fn from_shell(device: shell_windows::Win32::Graphics::Direct3D11::ID3D11Device) -> Result<Self> {
+    pub fn from_shell_with_generation(
+        device: shell_windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        generation: u64,
+    ) -> Result<Self> {
         use shell_windows::core::Interface as ShellInterface;
         // Both bindings own the same COM interface. Transfer the shell's cloned reference once.
         let d3d = unsafe { ID3D11Device::from_raw(device.into_raw()) };
-        Self::with_device(d3d)
+        Self::with_device(d3d, generation)
     }
 
-    fn with_device(d3d: ID3D11Device) -> Result<Self> {
+    fn with_device(d3d: ID3D11Device, generation: u64) -> Result<Self> {
         unsafe {
             let d2d_factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dxgi_device: IDXGIDevice = d3d.cast()?;
@@ -76,12 +81,40 @@ impl RenderDevice {
             let interop: ICompositorInterop = compositor.cast()?;
             let graphics = interop.CreateGraphicsDevice(&d2d)?;
 
-            Ok(Self { d3d, d2d_factory, d2d, dwrite, compositor, graphics })
+            Ok(Self { d3d, d2d_factory, d2d, dwrite, compositor, graphics, generation })
         }
     }
 
-    /// Rebuilds the D3D11/D2D1 devices and rebinds the existing composition graphics device
-    /// after a device-lost event. Returns `Ok(true)` when a new device was installed.
+    /// Rebinds this render device to a recovered shell `ID3D11Device` and
+    /// generation. No-op (`Ok(false)`) when already at `generation` with a
+    /// healthy device; otherwise recreates the D2D1 device and updates the
+    /// compositor graphics device via `SetRenderingDevice`.
+    pub fn rebind_shell_device(
+        &mut self,
+        device: shell_windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        generation: u64,
+    ) -> Result<bool> {
+        use shell_windows::core::Interface as ShellInterface;
+        unsafe {
+            if self.generation == generation && self.d3d.GetDeviceRemovedReason().is_ok() {
+                return Ok(false);
+            }
+            let d3d = ID3D11Device::from_raw(device.into_raw());
+            let dxgi_device: IDXGIDevice = d3d.cast()?;
+            let d2d = self.d2d_factory.CreateDevice(&dxgi_device)?;
+            let interop: ICompositionGraphicsDeviceInterop = self.graphics.cast()?;
+            interop.SetRenderingDevice(&d2d)?;
+            self.d3d = d3d;
+            self.d2d = d2d;
+            self.generation = generation;
+            Ok(true)
+        }
+    }
+
+    /// Standalone/test-only fallback: rebuilds an independent D3D11/D2D1
+    /// device and rebinds the existing composition graphics device after a
+    /// device-lost event. In embedded shell mode, prefer `rebind_shell_device`
+    /// driven by shell `Gfx::recover()`.
     pub fn recover(&mut self) -> Result<bool> {
         unsafe {
             if self.d3d.GetDeviceRemovedReason().is_ok() {
@@ -94,6 +127,7 @@ impl RenderDevice {
             interop.SetRenderingDevice(&d2d)?;
             self.d3d = d3d;
             self.d2d = d2d;
+            self.generation = self.generation.saturating_add(1);
             Ok(true)
         }
     }

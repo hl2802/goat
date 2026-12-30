@@ -72,6 +72,9 @@ struct Tracked {
 #[derive(Default)]
 struct State {
     manager: Option<Manager>,
+    manager_tokens: [i64; 2],
+    active: bool,
+    cancelled: bool,
     sessions: Vec<Tracked>,
     /// The track the picture is for.
     art_key: Option<(String, String)>,
@@ -124,7 +127,11 @@ fn datetime_to_tick_ms(universal: i64) -> u64 {
 
 impl MusicService {
     pub fn start(tx: EventSender) -> Self {
-        let shared = Arc::new(Shared { tx, state: Mutex::new(State::default()), shown: Mutex::new(Shown::default()) });
+        let shared = Arc::new(Shared {
+            tx,
+            state: Mutex::new(State { active: true, ..State::default() }),
+            shown: Mutex::new(Shown::default()),
+        });
         let weak = Arc::downgrade(&shared);
         if let Ok(mut live) = LIVE.lock() {
             *live = Some(weak.clone());
@@ -141,6 +148,35 @@ impl MusicService {
             log::debug(&format!("music thread failed: {e}"));
         }
         MusicService { shared }
+    }
+
+    /// Suspends or resumes WinRT per-session listeners when the island becomes hidden or visible.
+    pub fn set_active(&self, active: bool) {
+        let changed = self.shared.state.lock().is_ok_and(|mut st| {
+            if st.cancelled || st.active == active {
+                return false;
+            }
+            st.active = active;
+            if !active {
+                for t in st.sessions.drain(..) {
+                    unsubscribe(&t);
+                }
+                st.hand = None;
+                if let Ok(mut shown) = self.shared.shown.lock() {
+                    *shown = Shown::default();
+                }
+            }
+            true
+        });
+        if changed && active {
+            let weak = Arc::downgrade(&self.shared);
+            let _ = std::thread::Builder::new().name("music-resume".into()).spawn(move || {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                }
+                refresh(&weak);
+            });
+        }
     }
 
     /// Sends a button press to the shown session. Never blocks the caller.
@@ -192,10 +228,19 @@ impl MusicService {
 impl Drop for MusicService {
     fn drop(&mut self) {
         if let Ok(mut st) = self.shared.state.lock() {
+            st.cancelled = true;
+            st.active = false;
             for t in st.sessions.drain(..) {
                 unsubscribe(&t);
             }
+            let [t0, t1] = st.manager_tokens;
             if let Some(m) = st.manager.take() {
+                if t0 != 0 {
+                    let _ = m.RemoveSessionsChanged(t0);
+                }
+                if t1 != 0 {
+                    let _ = m.RemoveCurrentSessionChanged(t1);
+                }
                 drop(m);
             }
         }
@@ -205,17 +250,23 @@ impl Drop for MusicService {
 fn init(weak: &Weak<Shared>) -> Result<()> {
     let manager = Manager::RequestAsync()?.join()?;
     let w = weak.clone();
-    manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+    let t0 = manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
         refresh(&w);
         Ok(())
     }))?;
     let w = weak.clone();
-    manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+    let t1 = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
         refresh(&w);
         Ok(())
     }))?;
     if let Some(shared) = weak.upgrade()
         && let Ok(mut st) = shared.state.lock() {
+            if st.cancelled {
+                let _ = manager.RemoveSessionsChanged(t0);
+                let _ = manager.RemoveCurrentSessionChanged(t1);
+                return Ok(());
+            }
+            st.manager_tokens = [t0, t1];
             st.manager = Some(manager);
         }
     refresh(weak);
@@ -262,6 +313,9 @@ fn is_playing(s: &Session) -> bool {
 fn refresh(weak: &Weak<Shared>) {
     let Some(shared) = weak.upgrade() else { return };
     let Ok(mut st) = shared.state.lock() else { return };
+    if st.cancelled || !st.active {
+        return;
+    }
     let Some(manager) = st.manager.clone() else { return };
     let now = now_ms();
 

@@ -21,7 +21,7 @@ use super::{network, nightlight, radios, system};
 use crate::i18n::{tr, trf};
 use crate::events::{AppEvent, EventSender};
 use crate::log;
-use crate::support::Support;
+use crate::support::{CapabilityMatrix, CapabilityProbe, CapabilityStatus, ControlKind, LOCATION_SETTINGS_URI, Support};
 use crate::taskmgr::sys::ProcReader;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,6 +110,24 @@ pub struct ControlsState {
     pub answered: u64,
     /// Set when the last action could not be done.
     pub error: Option<String>,
+    /// Per-control capability status and documented `ms-settings:` fallback routing.
+    pub capabilities: CapabilityMatrix,
+    /// Documented `ms-settings:` URI suggested for the most recent unsupported/failed control.
+    pub fallback_uri: Option<&'static str>,
+}
+
+impl ControlsState {
+    #[cfg(test)]
+    pub fn fallback_for(&self, kind: ControlKind) -> &'static str {
+        self.capabilities.fallback_uri(kind)
+    }
+
+    #[cfg(test)]
+    pub fn location_fallback_uri(&self) -> Option<&'static str> {
+        (self.error.as_deref() == Some(LOCATION_OFF)
+            || matches!(self.capabilities.status(ControlKind::Wifi), CapabilityStatus::Limited(_)))
+        .then_some(LOCATION_SETTINGS_URI)
+    }
 }
 
 /// Drops all but the newest value of each slider and switch, so a fast drag
@@ -221,6 +239,10 @@ struct Devices {
     /// once while Windows is asked again (after Bluetooth is turned on that
     /// takes up to half a minute).
     known: Vec<DetailKind>,
+    /// Controls whose underlying write/WNF/registry call failed.
+    failed_controls: [bool; ControlKind::ALL.len()],
+    /// Documented `ms-settings:` URI for the latest unsupported/failed action.
+    last_fallback: Option<&'static str>,
 }
 
 /// A battery search's answer: a search that found nothing keeps the last
@@ -399,6 +421,8 @@ fn run(tx: &EventSender, rx: &Receiver<ControlAction>) {
         bt_asked: None,
         bt_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         known: Vec::new(),
+        failed_controls: [false; ControlKind::ALL.len()],
+        last_fallback: None,
     };
     d.brightness = d.display.brightness();
     let mut answered = 0;
@@ -436,7 +460,62 @@ fn run(tx: &EventSender, rx: &Receiver<ControlAction>) {
     }
 }
 
+fn control_kind_of(a: &ControlAction) -> Option<ControlKind> {
+    match a {
+        ControlAction::Volume(_) | ControlAction::AppVolume(_, _) | ControlAction::AppMute(_, _) | ControlAction::SpeakerMute(_) | ControlAction::OutputDevice(_) => Some(ControlKind::Volume),
+        ControlAction::MicMute(_) => Some(ControlKind::Mic),
+        ControlAction::Brightness(_) | ControlAction::SwitchScreen => Some(ControlKind::Brightness),
+        ControlAction::Wifi(_) | ControlAction::WifiConnect(_) | ControlAction::WifiDisconnect => Some(ControlKind::Wifi),
+        ControlAction::Bluetooth(_) | ControlAction::BtConnect(_, _) => Some(ControlKind::Bluetooth),
+        ControlAction::Airplane(_) => Some(ControlKind::Airplane),
+        ControlAction::NightLight(_) => Some(ControlKind::NightLight),
+        ControlAction::Hotspot(_) => Some(ControlKind::Hotspot),
+        ControlAction::Nearby(_) => Some(ControlKind::Nearby),
+        ControlAction::EnergySaver(_) => Some(ControlKind::EnergySaver),
+        ControlAction::LiveCaptions(_) => Some(ControlKind::LiveCaptions),
+        ControlAction::Project(_) => Some(ControlKind::Project),
+        ControlAction::Access(_, _) => Some(ControlKind::Accessibility),
+        ControlAction::Open(_) | ControlAction::Keys(_) | ControlAction::Detail(_) | ControlAction::Rescan => None,
+    }
+}
+
+fn live_captions_installed() -> bool {
+    system::system32("LiveCaptions.exe").is_some_and(|p| std::path::Path::new(&p).exists())
+}
+
+/// Ensures a switch/control never reports `Some(true)` (`On`) when its
+/// underlying API/WNF/registry call failed or when its capability status is
+/// unavailable/fallback-only.
+pub fn reported_toggle(raw: Option<bool>, status: CapabilityStatus, failed: bool) -> Option<bool> {
+    if !status.is_available() {
+        return None;
+    }
+    if failed {
+        return raw.map(|_| false);
+    }
+    raw
+}
+
+pub fn reported_bool(raw: bool, status: CapabilityStatus, failed: bool) -> bool {
+    status.is_available() && !failed && raw
+}
+
 fn apply(d: &mut Devices, a: &ControlAction) -> Result<(), String> {
+    d.last_fallback = None;
+    let outcome = apply_inner(d, a);
+    if let Some(kind) = control_kind_of(a) {
+        match &outcome {
+            Ok(()) => d.failed_controls[kind.index()] = false,
+            Err(_) => {
+                d.failed_controls[kind.index()] = true;
+                d.last_fallback = Some(kind.fallback_uri());
+            }
+        }
+    }
+    outcome
+}
+
+fn apply_inner(d: &mut Devices, a: &ControlAction) -> Result<(), String> {
     let audio = || d.audio.as_ref().ok_or_else(|| k!("No sound device").to_string());
     let win = |r: windows::core::Result<()>| r.map_err(|e| e.message().to_string());
     match a {
@@ -481,6 +560,9 @@ fn apply(d: &mut Devices, a: &ControlAction) -> Result<(), String> {
         ControlAction::Nearby(on) => system::set_nearby(*on),
         ControlAction::EnergySaver(on) => set_energy_saver(*on),
         ControlAction::LiveCaptions(on) => {
+            if *on && (crate::store::STORE || !live_captions_installed()) {
+                return Err(tr("Not supported on this Windows build").into());
+            }
             system::set_live_captions(*on, &mut d.procs);
             Ok(())
         }
@@ -577,12 +659,53 @@ fn until(name: &str, on: bool, state: impl Fn() -> Option<bool>) -> Result<(), S
 }
 
 fn read(d: &mut Devices, answered: u64, error: Option<String>) -> ControlsState {
-    let (wifi, bluetooth) = d.radios.states();
+    let (wifi_raw, bt_raw) = d.radios.states();
+    let mic_muted = d.audio.as_ref().and_then(|a| a.mic_muted());
+    let airplane_raw = radios::airplane();
+    let energy_raw = system::energy_saver();
+    let live_raw = system::live_captions(&mut d.procs);
+    let night_raw = nightlight::read();
+    let hotspot_raw = network::hotspot();
+    let nearby_raw = system::nearby();
+    let location_blocked = d.list_error.as_deref() == Some(LOCATION_OFF);
+
+    let mut capabilities = CapabilityMatrix::from_probe(&CapabilityProbe {
+        wifi: wifi_raw,
+        wifi_location_blocked: location_blocked,
+        bluetooth: bt_raw,
+        brightness: d.brightness.is_some(),
+        audio: d.audio.is_some(),
+        mic: mic_muted.is_some(),
+        energy_saver: energy_raw,
+        night_light: night_raw,
+        nearby: nearby_raw,
+        hotspot: hotspot_raw,
+        airplane: airplane_raw,
+        live_captions: live_captions_installed(),
+        project: d.project.is_some() || d.display.screens().len() > 1,
+        store_packaged: crate::store::STORE,
+    });
+    for kind in ControlKind::ALL {
+        if d.failed_controls[kind.index()] {
+            capabilities.mark_fallback(kind);
+        }
+    }
+
+    let wifi = reported_toggle(wifi_raw, capabilities.status(ControlKind::Wifi), d.failed_controls[ControlKind::Wifi.index()]);
+    let bluetooth = reported_toggle(bt_raw, capabilities.status(ControlKind::Bluetooth), d.failed_controls[ControlKind::Bluetooth.index()]);
+    let airplane = reported_toggle(airplane_raw, capabilities.status(ControlKind::Airplane), d.failed_controls[ControlKind::Airplane.index()]);
+    let energy_saver = reported_toggle(energy_raw, capabilities.status(ControlKind::EnergySaver), d.failed_controls[ControlKind::EnergySaver.index()]);
+    let live_captions = reported_bool(live_raw, capabilities.status(ControlKind::LiveCaptions), d.failed_controls[ControlKind::LiveCaptions.index()]);
+    let night_light = reported_toggle(night_raw, capabilities.status(ControlKind::NightLight), d.failed_controls[ControlKind::NightLight.index()]);
+    let hotspot = reported_toggle(hotspot_raw, capabilities.status(ControlKind::Hotspot), d.failed_controls[ControlKind::Hotspot.index()]);
+    let nearby = reported_toggle(nearby_raw, capabilities.status(ControlKind::Nearby), d.failed_controls[ControlKind::Nearby.index()]);
+
+    let fallback_uri = d.last_fallback.or_else(|| (location_blocked && wifi != Some(false)).then_some(LOCATION_SETTINGS_URI));
     ControlsState {
         volume: d.audio.as_ref().and_then(|a| a.volume()),
         outputs: d.audio.as_ref().map(|a| a.list_outputs()).unwrap_or_default(),
         apps: d.audio.as_ref().map(|a| a.apps()).unwrap_or_default(),
-        mic_muted: d.audio.as_ref().and_then(|a| a.mic_muted()),
+        mic_muted,
         brightness: d.brightness,
         screen: d.display.chosen(),
         screens: d.display.screens().len(),
@@ -590,12 +713,12 @@ fn read(d: &mut Devices, answered: u64, error: Option<String>) -> ControlsState 
         wifi_name: wifi.filter(|on| *on).and_then(|_| network::wifi_name()),
         bluetooth,
         bt_connected: bluetooth.filter(|on| *on).and_then(|_| d.connected_device()),
-        airplane: radios::airplane(),
-        energy_saver: system::energy_saver(),
-        live_captions: system::live_captions(&mut d.procs),
-        night_light: nightlight::read(),
-        hotspot: network::hotspot(),
-        nearby: system::nearby(),
+        airplane,
+        energy_saver,
+        live_captions,
+        night_light,
+        hotspot,
+        nearby,
         battery: system::battery(),
         networks: d.networks.clone(),
         bt_devices: d.bt.clone(),
@@ -606,6 +729,8 @@ fn read(d: &mut Devices, answered: u64, error: Option<String>) -> ControlsState 
         list_slow: d.list_slow,
         answered,
         error: error.or_else(|| list_error_shown(d.list_error.clone(), wifi)),
+        capabilities,
+        fallback_uri,
     }
 }
 
@@ -778,5 +903,24 @@ mod tests {
             coalesce(vec![m("app_a", true), m("app_b", true), m("app_a", false)]),
             vec![m("app_b", true), m("app_a", false)]
         );
+    }
+
+    #[test]
+    fn failed_or_unsupported_controls_never_report_on_and_expose_ms_settings_fallback() {
+        assert_eq!(reported_toggle(Some(true), CapabilityStatus::Supported, true), Some(false));
+        assert_eq!(reported_toggle(Some(true), CapabilityStatus::FallbackSettings("ms-settings:nightlight"), false), None);
+        assert_eq!(reported_toggle(Some(true), CapabilityStatus::Unavailable("missing"), false), None);
+        assert_eq!(reported_toggle(None, CapabilityStatus::Supported, false), None);
+        assert_eq!(reported_toggle(Some(true), CapabilityStatus::Supported, false), Some(true));
+
+        assert!(!reported_bool(true, CapabilityStatus::FallbackSettings("ms-settings:easeofaccess-closedcaptions"), false));
+        assert!(!reported_bool(true, CapabilityStatus::Supported, true));
+        assert!(reported_bool(true, CapabilityStatus::Supported, false));
+
+        let mut st = ControlsState::default();
+        st.capabilities.mark_fallback(ControlKind::EnergySaver);
+        assert_eq!(st.fallback_for(ControlKind::EnergySaver), "ms-settings:batterysaver");
+        st.error = Some(LOCATION_OFF.into());
+        assert_eq!(st.location_fallback_uri(), Some("ms-settings:privacy-location"));
     }
 }

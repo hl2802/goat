@@ -136,6 +136,14 @@ fn draw_once<F: FnOnce(&mut Painter)>(
     scale: f32,
     f: F,
 ) -> Result<()> {
+    let hc_theme;
+    let theme = if crate::ui::tokens::is_high_contrast() {
+        let dark = theme.text.0 > theme.tint.0;
+        hc_theme = crate::ui::tokens::high_contrast_theme(dark);
+        &hc_theme
+    } else {
+        theme
+    };
     unsafe {
         let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
         let mut offset = POINT::default();
@@ -292,6 +300,19 @@ impl Painter<'_> {
             self.cache.formats.borrow_mut().insert(key, f.clone());
             Some(f)
         }
+    }
+
+    pub fn tokens(&self) -> crate::ui::tokens::UiTokens {
+        crate::ui::tokens::UiTokens::from_theme(
+            self.theme,
+            crate::ui::tokens::is_high_contrast(),
+            !crate::ui::hover::animations_on(),
+        )
+    }
+
+    pub fn focus_ring(&mut self, r: RectF, radius: f32) {
+        let t = self.tokens();
+        self.round_rect_stroke(r.inset(-1.5), radius + 1.5, t.focus_width, t.border_focus);
     }
 
     pub fn round_rect(&mut self, r: RectF, radius: f32, c: Rgba) {
@@ -613,7 +634,8 @@ impl Painter<'_> {
         let bar = RectF { y: r.y + r.h / 2.0 - 2.0, h: 4.0, ..r };
         self.progress(bar, value, c);
         let x = r.x + r.w * value.clamp(0.0, 1.0);
-        self.circle(x, r.y + r.h / 2.0, (r.h / 2.0).min(8.0), self.theme.text);
+        let thumb = self.tokens().text_primary;
+        self.circle(x, r.y + r.h / 2.0, (r.h / 2.0).min(8.0), thumb);
     }
 }
 

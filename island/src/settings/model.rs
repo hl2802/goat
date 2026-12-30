@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::config::{Backdrop, Rgba, BarApps, BatteryOpens, QuickButton, StartLogo, BarEdge, BarHide, BarMonitors, BarShape, BarSpeed, BarWidth, ClockDate, Config, Dodge, FollowMode, Idle, OpenOn, PANELS, Shape, SortBy, VerticalAlign, with_panel};
+use crate::config::{Rgba, BarApps, BatteryOpens, QuickButton, StartLogo, BarEdge, BarHide, BarMonitors, BarShape, BarSpeed, BarWidth, ClockDate, Config, Dodge, FollowMode, Idle, OpenOn, PANELS, Shape, SortBy, VerticalAlign, with_panel};
 use crate::i18n::Lang;
 use crate::layout::{OPEN_WIDTH_MIN, SLIM_H_MAX, SLIM_H_MIN};
 use crate::panels::PanelId;
@@ -721,11 +721,6 @@ pub fn chosen_language(value: &str) -> &'static str {
 /// What a switch turned `on` needs on too: the line is on the Show desktop strip.
 pub fn needs(table: &str, key: &str, on: bool) -> Option<&'static str> {
     (on && (table, key) == ("taskbar", "desktop_line")).then_some("desktop")
-}
-
-/// Is this theme a glass (see-through) one, for its preview card.
-pub fn is_glass(b: Backdrop) -> bool {
-    b == Backdrop::Glass
 }
 
 #[cfg(test)]

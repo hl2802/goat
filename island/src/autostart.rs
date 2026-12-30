@@ -2,8 +2,10 @@
 
 use std::path::Path;
 
+#[cfg(any(test, feature = "standalone"))]
+use windows::Win32::System::Registry::RegDeleteKeyValueW;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegDeleteKeyValueW, RegDeleteValueW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegDeleteValueW,
     RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::core::{PCWSTR, w};
@@ -50,6 +52,7 @@ pub fn apply(enabled: bool) -> windows::core::Result<()> {
 }
 
 /// When the app is removed from this PC.
+#[cfg(any(test, feature = "standalone"))]
 pub fn remove() -> windows::core::Result<()> {
     if read().is_none() {
         return Ok(());

@@ -146,6 +146,7 @@ enum Mode {
 /// `preview` wins over `enabled`, so a look never hides Windows' bar.
 /// Whether the dock will take Windows' taskbar's place: then a taskbar left
 /// hidden by the last run stays hidden for it, instead of blinking back first.
+#[cfg(any(test, feature = "standalone"))]
 pub fn takes_over(t: &TaskbarCfg) -> bool {
     mode_of(t) == Some(Mode::Real)
 }

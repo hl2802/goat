@@ -1379,6 +1379,7 @@ fn labels(options: &[(&'static str, &'static str)]) -> Vec<&'static str> {
 
 /// With Windows' transparency off there is no acrylic: paint a deep
 /// background with soft colour glows so the frosted cards still read as glass.
+#[cfg(any(test, feature = "standalone"))]
 pub fn aurora(p: &mut Painter, w: f32, h: f32) {
     p.round_rect(RectF { x: 0.0, y: 0.0, w, h }, 0.0, Rgba(0x0E, 0x0E, 0x14, 0xFF));
     let a = p.theme.accent;

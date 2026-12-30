@@ -6,6 +6,8 @@ use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Foundation::TypedEventHandler;
@@ -92,13 +94,26 @@ enum Wake {
 /// Handle to the listener thread; dropping it stops the thread.
 pub struct Listener {
     cmd: Sender<Cmd>,
+    done: Option<Arc<(Mutex<bool>, Condvar)>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Listener {
     pub fn start(tx: EventSender) -> Listener {
         let (cmd, rx) = channel();
         let refresh = cmd.clone();
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_w = Arc::clone(&done);
         let spawned = std::thread::Builder::new().name("notifications".into()).spawn(move || {
+            struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    let (lock, cvar) = &*self.0;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cvar.notify_all();
+                }
+            }
+            let _done_guard = DoneGuard(done_w);
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
@@ -106,10 +121,17 @@ impl Listener {
                 log::debug(&format!("notifications listener stopped: {e}"));
             }
         });
-        if let Err(e) = spawned {
-            log::debug(&format!("notifications thread failed to start: {e}"));
-        }
-        Listener { cmd }
+        let thread = match spawned {
+            Ok(h) => Some(h),
+            Err(e) => {
+                log::debug(&format!("notifications thread failed to start: {e}"));
+                let (lock, cvar) = &*done;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cvar.notify_all();
+                None
+            }
+        };
+        Listener { cmd, done: Some(done), thread }
     }
 
     pub fn set_active(&self, on: bool) {
@@ -127,11 +149,26 @@ impl Listener {
     pub fn set_dnd(&self, on: bool) {
         let _ = self.cmd.send(Cmd::SetDnd(on));
     }
+
+    /// Signals stop and waits up to `deadline` for the listener thread to exit.
+    fn stop_with_deadline(&mut self, deadline: Duration) -> bool {
+        let _ = self.cmd.send(Cmd::Stop);
+        let Some(done) = self.done.as_ref() else { return true };
+        let (lock, cvar) = &**done;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cvar.wait_timeout_while(guard, deadline, |finished| !*finished).unwrap_or_else(|e| e.into_inner());
+        let finished = *guard;
+        drop(guard);
+        if finished && let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        finished
+    }
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        let _ = self.cmd.send(Cmd::Stop);
+        self.stop_with_deadline(Duration::from_millis(50));
     }
 }
 
@@ -149,16 +186,23 @@ fn run(tx: &EventSender, rx: &Receiver<Cmd>, refresh: Sender<Cmd>) -> windows::c
         let _ = refresh.send(Cmd::Refresh);
         Ok(())
     });
-    let events = l.NotificationChanged(&handler).ok();
-    serve(&l, tx, rx, events.is_some());
-    if let Some(token) = events {
+    let mut event_token = l.NotificationChanged(&handler).ok();
+    serve(&l, tx, rx, &handler, &mut event_token);
+    if let Some(token) = event_token.take() {
         let _ = l.RemoveNotificationChanged(token);
     }
     Ok(())
 }
 
 /// Keeps the UI's list up to date until the handle is dropped.
-fn serve(l: &UserNotificationListener, tx: &EventSender, rx: &Receiver<Cmd>, events: bool) {
+fn serve(
+    l: &UserNotificationListener,
+    tx: &EventSender,
+    rx: &Receiver<Cmd>,
+    handler: &TypedEventHandler<UserNotificationListener, windows::UI::Notifications::UserNotificationChangedEventArgs>,
+    event_token: &mut Option<i64>,
+) {
+    let events = event_token.is_some();
     log::debug(&format!("notifications: change events {}", if events { "on" } else { "off, polling" }));
     let mut active = true;
     let mut last = 0u64;
@@ -182,13 +226,19 @@ fn serve(l: &UserNotificationListener, tx: &EventSender, rx: &Receiver<Cmd>, eve
     loop {
         let now_ms = tick_ms();
         let settle_in = settle_at.map(|t| t.saturating_duration_since(Instant::now()));
-        let wait = next_wait(active, events, settle_in, pending_dismiss.has_pending(now_ms));
+        let wait = next_wait(active, event_token.is_some(), settle_in, pending_dismiss.has_pending(now_ms));
         let Some(wake) = next(rx, wait) else { break };
         match wake {
             Wake::Cmd(Cmd::Active(on)) => {
                 active = on;
                 if !on {
+                    if let Some(tok) = event_token.take() {
+                        let _ = l.RemoveNotificationChanged(tok);
+                    }
                     continue;
+                }
+                if event_token.is_none() {
+                    *event_token = l.NotificationChanged(handler).ok();
                 }
                 if let Ok(items) = read_all(l) {
                     broadcast(&items, &mut pending_dismiss);
@@ -241,7 +291,7 @@ fn serve(l: &UserNotificationListener, tx: &EventSender, rx: &Receiver<Cmd>, eve
                         }
                         Err(e) => log::debug(&format!("notifications read failed: {e}")),
                     }
-                } else if expired || (active && !events) {
+                } else if expired || (active && event_token.is_none()) {
                     match read_all(l) {
                         Ok(items) => broadcast(&items, &mut pending_dismiss),
                         Err(e) => log::debug(&format!("notifications read failed: {e}")),
@@ -336,7 +386,7 @@ mod tests {
     fn reading_ends_with_the_handle_although_windows_still_holds_a_sender() {
         let (cmd, rx) = channel();
         let windows = cmd.clone();
-        let l = Listener { cmd };
+        let l = Listener { cmd, done: None, thread: None };
         l.dismiss(7);
         drop(l);
         let soon = Some(Duration::from_millis(1));

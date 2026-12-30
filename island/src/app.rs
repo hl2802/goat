@@ -7,6 +7,9 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
+#[cfg(any(test, feature = "standalone"))]
+use std::sync::Mutex;
 use std::sync::mpsc::Receiver;
 
 use windows::Foundation::Numerics::Vector2;
@@ -14,14 +17,13 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::Ime::{GCS_COMPSTR, GCS_RESULTSTR, IME_COMPOSITION_STRING, ISC_SHOWUICOMPOSITIONWINDOW, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_BACK, VK_LWIN};
-use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, HWND_TOPMOST, KillTimer, PostMessageW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SPI_SETDESKWALLPAPER, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, ShowWindow, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE, WM_LBUTTONDOWN,
+    SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, ShowWindow, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE, WM_LBUTTONDOWN,
     WM_LBUTTONUP,
     DefWindowProcW, WM_CHAR, WM_CLIPBOARDUPDATE, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_CLOSE, WM_HOTKEY, WM_KEYDOWN, WM_MOUSEMOVE, WM_SYSCHAR, WM_SYSKEYUP, WM_MOUSEWHEEL, WM_MOUSEHWHEEL, WM_RBUTTONUP, WM_TIMER,
 };
-use windows::core::{HSTRING, Result, w};
+use windows::core::{Result, w};
 
 use crate::calendar::dates::Day;
 use crate::i18n::{tr, trf};
@@ -165,6 +167,11 @@ pub struct App {
     /// The graphics device is gone, and a new start waits for one.
     gpu_lost: bool,
     gpu_attempts: u32,
+    host_hwnd: isize,
+    clip_sync: Arc<dyn crate::clipboard::watch::ClipboardPolicySync>,
+    providers: crate::IslandProviders,
+    pending_device: crate::PendingDeviceSlot,
+    purge_result: crate::PurgeResultSlot,
     /// The text the settings came from. None when it couldn't be read at the
     /// start: whatever is read next counts as new.
     config_text: Option<String>,
@@ -521,6 +528,7 @@ fn draw_idle(p: &mut Painter, area: RectF, theme: &crate::config::Theme, date: C
 
 /// How the closed clock fits in `w`: the text's scale, and whether the day
 /// still shows. `tw` and `dw` are the time's and day's widths at full size.
+#[cfg(test)]
 fn idle_fit(w: f32, tw: f32, dw: f32, mark: f32) -> (f32, bool) {
     idle_fit_scaled(w, tw, dw, mark, IDLE_GAP, IDLE_PAD)
 }
@@ -542,9 +550,17 @@ fn idle_fit_scaled(w: f32, tw: f32, dw: f32, mark: f32, gap: f32, pad: f32) -> (
     ((room / (tw + mark)).min(1.0), false)
 }
 
-fn make_panel(id: PanelId, tx: &EventSender) -> Box<dyn Panel> {
+fn make_panel(
+    id: PanelId,
+    tx: &EventSender,
+    clip_sync: &Arc<dyn crate::clipboard::watch::ClipboardPolicySync>,
+    providers: &crate::IslandProviders,
+) -> Box<dyn Panel> {
     match id {
-        PanelId::Music => Box::new(MusicPanel::new(tx.clone())),
+        PanelId::Music => match (&providers.media, &providers.audio) {
+            (None, None) => Box::new(MusicPanel::new(tx.clone())),
+            _ => Box::new(MusicPanel::with_providers(tx.clone(), providers.media.clone(), providers.audio.clone())),
+        },
         PanelId::Ai => Box::new(crate::ai::panel::AiPanel::default()),
         PanelId::Calendar => Box::new(crate::calendar::panel::CalendarPanel::new(tx)),
         PanelId::Todo => Box::new(crate::todo::panel::TodoPanel::new()),
@@ -556,8 +572,18 @@ fn make_panel(id: PanelId, tx: &EventSender) -> Box<dyn Panel> {
         PanelId::Search => Box::new(crate::search::panel::SearchPanel::new()),
         PanelId::Tools => Box::new(tools::panel::ToolsPanel::new()),
         PanelId::TaskMgr => Box::new(crate::taskmgr::panel::TaskPanel::new()),
-        PanelId::Clipboard => Box::new(crate::clipboard::panel::ClipPanel::new()),
-        PanelId::Notifications => Box::new(crate::notifications::panel::NotifPanel::new(tx)),
+        PanelId::Clipboard => {
+            let mut panel = crate::clipboard::panel::ClipPanel::with_sync(clip_sync.clone());
+            let hwnd = tx.hwnd().0 as isize;
+            panel.set_sync_notifier(Arc::new(move || unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), crate::WM_APP_CLIP_SYNC, WPARAM(0), LPARAM(0));
+            }));
+            Box::new(panel)
+        }
+        PanelId::Notifications => match &providers.notif {
+            None => Box::new(crate::notifications::panel::NotifPanel::new(tx)),
+            Some(p) => Box::new(crate::notifications::panel::NotifPanel::with_provider(tx, Some(Arc::clone(p)))),
+        },
         PanelId::Controls => Box::new(crate::controls::panel::ControlsPanel::new()),
     }
 }
@@ -607,11 +633,17 @@ fn tray_visible(cfg: &Config) -> bool {
 
 /// Builds panels in config order, reusing existing ones (they keep their
 /// state and background services).
-fn arrange_panels(ids: &[PanelId], mut old: Vec<Box<dyn Panel>>, tx: &EventSender) -> Vec<Box<dyn Panel>> {
+fn arrange_panels(
+    ids: &[PanelId],
+    mut old: Vec<Box<dyn Panel>>,
+    tx: &EventSender,
+    clip_sync: &Arc<dyn crate::clipboard::watch::ClipboardPolicySync>,
+    providers: &crate::IslandProviders,
+) -> Vec<Box<dyn Panel>> {
     ids.iter()
         .map(|id| match old.iter().position(|p| p.id() == *id) {
             Some(i) => old.swap_remove(i),
-            None => make_panel(*id, tx),
+            None => make_panel(*id, tx, clip_sync, providers),
         })
         .collect()
 }
@@ -646,7 +678,39 @@ fn take_config(cfg: &mut ConfigHolder, known: &mut Option<String>, bad: &mut boo
 
 impl App {
     /// `config_text` is what `cfg` was read from.
+    #[cfg(any(test, feature = "standalone"))]
     pub fn new(cfg: Config, config_text: Option<String>, tx: EventSender, rx: Receiver<AppEvent>, dev: RenderDevice) -> Result<Self> {
+        let clip_sync = crate::clipboard::watch::LocalClipboardSync::shared(cfg.clipboard.enabled);
+        Self::new_attached(
+            cfg,
+            config_text,
+            tx,
+            rx,
+            dev,
+            0,
+            clip_sync,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            crate::IslandProviders::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_attached(
+        cfg: Config,
+        config_text: Option<String>,
+        tx: EventSender,
+        rx: Receiver<AppEvent>,
+        dev: RenderDevice,
+        host_hwnd: isize,
+        clip_sync: Arc<dyn crate::clipboard::watch::ClipboardPolicySync>,
+        pending_device: crate::PendingDeviceSlot,
+        purge_result: crate::PurgeResultSlot,
+        providers: crate::IslandProviders,
+    ) -> Result<Self> {
+        if providers.metrics.is_some() {
+            crate::taskmgr::sys::set_shared_metrics_provider(providers.metrics.clone());
+        }
         let hwnd = tx.hwnd();
         let mut visual = IslandVisual::new(&dev, hwnd)?;
         visual.content_from_island();
@@ -662,13 +726,18 @@ impl App {
         crate::calendar::feeds::set_notes(cfg.calendar.notes);
         crate::music::session::set_player(&cfg.music.player);
         crate::screentime::watch::set_keep(cfg.screentime.keep.days());
-        let panels = arrange_panels(&panel_ids(&cfg), Vec::new(), &tx);
+        let panels = arrange_panels(&panel_ids(&cfg), Vec::new(), &tx, &clip_sync, &providers);
         config::watch::spawn(config::data_dir(), tx.clone());
         crate::render::lost::tell(hwnd);
         let mut app = App {
             started: std::time::Instant::now(),
             gpu_lost: false,
             gpu_attempts: 0,
+            host_hwnd,
+            clip_sync,
+            providers,
+            pending_device,
+            purge_result,
             cfg: ConfigHolder { current: cfg },
             config_bad: false,
             config_text,
@@ -1903,7 +1972,6 @@ impl App {
                 self.redraw();
             }
             AppEvent::Update(s) => self.on_update(s),
-            AppEvent::ShowRequested => self.set_paused(false),
             AppEvent::ConfigError(e) => {
                 log::debug(&format!("config.toml: {e}"));
                 self.push_popup(PopupKind::Error(e.to_string()));
@@ -2066,8 +2134,19 @@ impl App {
         if new_order != old_order {
             let active_id = old_order.get(self.active).copied();
             let old = std::mem::take(&mut self.panels);
-            self.panels = arrange_panels(&new_order, old, &self.tx);
+            self.panels = arrange_panels(&new_order, old, &self.tx, &self.clip_sync, &self.providers);
             self.active = active_id.and_then(|id| self.panels.iter().position(|p| p.id() == id)).unwrap_or(0);
+        }
+        if !crate::is_trial() {
+            let want = self.cfg.current.clipboard.enabled;
+            if self.clip_sync.state().enabled != want {
+                self.clip_sync.set_enabled(want);
+                if !want {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd()), TIMER_CLIP);
+                    }
+                }
+            }
         }
         self.update_foreground_watch();
         self.tell_tabs();
@@ -2348,6 +2427,63 @@ impl App {
         }
     }
 
+    fn recover_shell_device(
+        &mut self,
+        device: shell_windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        generation: u64,
+    ) -> bool {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd()), TIMER_GPU);
+        }
+        match self.dev.rebind_shell_device(device, generation) {
+            Ok(true) => {
+                self.gpu_lost = false;
+                self.gpu_attempts = 0;
+                self.text = TextCache::default();
+                let active_id = self.panels.get(self.active).map(|p| p.id());
+                self.panels.clear();
+                self.panels = arrange_panels(&panel_ids(&self.cfg.current), Vec::new(), &self.tx, &self.clip_sync, &self.providers);
+                self.active = active_id.and_then(|id| self.panels.iter().position(|p| p.id() == id)).unwrap_or(0);
+                let _ = self.resize_content();
+                self.set_island_theme();
+                taskbar::sync(&self.cfg.current, &self.dev, &self.tx);
+                self.redraw();
+                self.update_bars();
+                true
+            }
+            Ok(false) => {
+                self.gpu_lost = false;
+                self.gpu_attempts = 0;
+                true
+            }
+            Err(e) => {
+                log::debug(&format!("island rebind_shell_device failed: {e}"));
+                false
+            }
+        }
+    }
+
+    fn purge_legacy_clipboard_items(&mut self) -> std::result::Result<crate::LegacyPrivateReport, String> {
+        let clip_idx = self.panels.iter().position(|p| p.id() == PanelId::Clipboard);
+        let active_was_clip = clip_idx == Some(self.active);
+        if let Some(idx) = clip_idx {
+            // Drop ClipPanel first so any non-legacy changes flush before disk purge.
+            let dropped = self.panels.remove(idx);
+            drop(dropped);
+        }
+        let clip_dir = config::data_dir().join("clipboard");
+        let result = crate::clipboard::store::purge_legacy_private(&clip_dir.join("history.json"), &clip_dir.join("images"))
+            .map_err(|e| e.to_string());
+        if let Some(idx) = clip_idx {
+            let panel = make_panel(PanelId::Clipboard, &self.tx, &self.clip_sync, &self.providers);
+            self.panels.insert(idx.min(self.panels.len()), panel);
+            if active_was_clip && self.size == SizeClass::Expanded {
+                self.redraw();
+            }
+        }
+        result
+    }
+
     /// The setup takes over, and starts the new version.
     fn install_update(&mut self) {
         match update::install() {
@@ -2569,9 +2705,41 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_CLIPBOARDUPDATE => {
-                unsafe {
-                    SetTimer(Some(self.hwnd()), TIMER_CLIP, CLIP_SETTLE_MS, None);
+                let policy = self.clip_sync.state();
+                if crate::is_trial() || !policy.enabled || policy.paused {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd()), TIMER_CLIP);
+                    }
+                } else {
+                    unsafe {
+                        SetTimer(Some(self.hwnd()), TIMER_CLIP, CLIP_SETTLE_MS, None);
+                    }
                 }
+                Some(LRESULT(0))
+            }
+            m if m == crate::WM_APP_CLIP_SYNC => {
+                let policy = self.clip_sync.state();
+                if !policy.enabled || policy.paused {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd()), TIMER_CLIP);
+                    }
+                }
+                if self.size == SizeClass::Expanded && self.panels.get(self.active).is_some_and(|p| p.id() == PanelId::Clipboard) {
+                    self.redraw();
+                }
+                Some(LRESULT(0))
+            }
+            m if m == crate::WM_APP_GPU_GENERATION => {
+                let pending = self.pending_device.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let ok = match pending {
+                    Some((device, generation)) => self.recover_shell_device(device, generation),
+                    None => false,
+                };
+                Some(LRESULT(if ok { 1 } else { 0 }))
+            }
+            m if m == crate::WM_APP_PURGE_LEGACY_CLIP => {
+                let res = self.purge_legacy_clipboard_items();
+                *self.purge_result.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
                 Some(LRESULT(0))
             }
             WM_TIMER if wparam.0 == TIMER_ACCENT => {
@@ -2582,6 +2750,15 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_APP_GPU_LOST => {
+                if self.host_hwnd != 0 {
+                    if !std::mem::replace(&mut self.gpu_lost, true) {
+                        log::debug("island graphics device lost; notifying shell");
+                        unsafe {
+                            let _ = PostMessageW(Some(HWND(self.host_hwnd as *mut _)), crate::WM_APP_SHELL_GPU_LOST, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    return Some(LRESULT(0));
+                }
                 // Every failed drawing says so; the first one is enough.
                 if !std::mem::replace(&mut self.gpu_lost, true) {
                     self.gpu_attempts = 0;
@@ -2674,7 +2851,10 @@ impl App {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd()), TIMER_CLIP);
                 }
-                self.route_to_panels(&AppEvent::ClipboardChanged);
+                let policy = self.clip_sync.state();
+                if !crate::is_trial() && policy.enabled && !policy.paused {
+                    self.route_to_panels(&AppEvent::ClipboardChanged);
+                }
                 Some(LRESULT(0))
             }
             WM_CHAR if self.size == SizeClass::Expanded => {
@@ -3051,6 +3231,9 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        if self.providers.metrics.is_some() {
+            crate::taskmgr::sys::set_shared_metrics_provider(None);
+        }
         taskbar::shutdown();
         tools::convert::end();
         foreground::stop();
@@ -3101,17 +3284,6 @@ fn choose_monitor(cfg: &Config) -> Option<MonitorInfo> {
     let list = monitors::enumerate();
     let cursor = monitors::cursor_monitor().map(|m| m.id);
     monitors::pick_monitor(cfg.general.follow, cfg.general.fixed_monitor.as_deref(), cursor.as_deref(), &list).cloned()
-}
-
-/// Opens config.toml in the default editor, creating an empty one if missing.
-fn open_settings_file() {
-    let path = config::config_path();
-    if !path.exists() {
-        let _ = std::fs::write(&path, "# goat settings. Empty = all defaults. See README for every option.\n");
-    }
-    unsafe {
-        ShellExecuteW(None, w!("open"), &HSTRING::from(path.as_os_str()), None, None, SW_SHOWNORMAL);
-    }
 }
 
 /// `WM_SETTINGCHANGE` says "ImmersiveColorSet" when Windows' colours change.

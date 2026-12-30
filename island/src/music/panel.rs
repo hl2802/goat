@@ -2,6 +2,7 @@
 //! the closed island's live activity (art + equaliser) while playing.
 
 use crate::i18n::tr;
+use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use windows::Win32::System::SystemInformation::GetTickCount64;
 use super::lyrics::{LyricLine, TrackQuery, current_line, fetch};
 use super::session::MusicService;
 use super::timeline::{estimate_position, steady_position};
-use super::{MediaSnapshot, MusicAction, empty};
+use super::{AudioProvider, MediaProvider, MediaSnapshot, MusicAction, empty};
 use crate::config::Rgba;
 use crate::controls::audio::{AppVolume, Audio};
 use crate::events::{AppEvent, EventSender};
@@ -27,10 +28,6 @@ const ART: f32 = 88.0;
 const ART_RADIUS: f32 = 16.0;
 /// Decoded art size (px); big enough for the panel at 200 % scaling.
 const ART_DECODE_PX: u32 = 192;
-const GLYPH_PLAY: char = '\u{E768}';
-const GLYPH_PAUSE: char = '\u{E769}';
-const GLYPH_PREV: char = '\u{E892}';
-const GLYPH_NEXT: char = '\u{E893}';
 const GLYPH_MUSIC: char = '\u{E8D6}';
 
 /// Redraw interval while the wave moves or a button press fades (~30 fps).
@@ -465,7 +462,12 @@ fn now_ms() -> u64 {
 }
 
 pub struct MusicPanel {
-    svc: MusicService,
+    svc: Option<MusicService>,
+    media_provider: Option<Arc<dyn MediaProvider>>,
+    media_sub: Option<Box<dyn Any + Send + Sync>>,
+    _media_hook: Option<Box<dyn Any + Send + Sync>>,
+    audio_provider: Option<Arc<dyn AudioProvider>>,
+    audio_sub: Option<Box<dyn Any + Send + Sync>>,
     snap: Option<MediaSnapshot>,
     art_src: Option<Arc<Vec<u8>>>,
     art: Option<ID2D1Bitmap1>,
@@ -498,9 +500,31 @@ pub struct MusicPanel {
 
 impl MusicPanel {
     pub fn new(tx: EventSender) -> Self {
+        Self::with_providers(tx, None, None)
+    }
+
+    pub fn with_providers(
+        tx: EventSender,
+        media_provider: Option<Arc<dyn MediaProvider>>,
+        audio_provider: Option<Arc<dyn AudioProvider>>,
+    ) -> Self {
+        let (svc, media_sub, media_hook, initial_snap) = if let Some(p) = &media_provider {
+            let sub = Some(p.subscribe());
+            let ev_tx = tx.clone();
+            let hook = p.on_update(Arc::new(move |snap| ev_tx.send(AppEvent::Media(snap))));
+            let snap = p.snapshot();
+            (None, sub, hook, snap)
+        } else {
+            (Some(MusicService::start(tx)), None, None, None)
+        };
         MusicPanel {
-            svc: MusicService::start(tx),
-            snap: None,
+            svc,
+            media_provider,
+            media_sub,
+            _media_hook: media_hook,
+            audio_provider,
+            audio_sub: None,
+            snap: initial_snap,
             art_src: None,
             art: None,
             art_accent: None,
@@ -527,6 +551,11 @@ impl MusicPanel {
     /// row: the followed player's own level when its session is found, so
     /// the slider moves that player and not everything; else the master.
     fn refresh_volume(&mut self) {
+        if let Some(ap) = &self.audio_provider {
+            self.volume_key = None;
+            self.volume = ap.master_volume();
+            return;
+        }
         self.audio = Audio::new().ok();
         let last = self.volume_key.take();
         self.volume = self.audio.as_ref().and_then(Audio::volume);
@@ -568,7 +597,15 @@ impl MusicPanel {
 
     fn apply_volume(&mut self, f: f32) {
         let f = f.clamp(0.0, 1.0);
-        if let Some(a) = &self.audio {
+        if let Some(ap) = &self.audio_provider {
+            let done = match &self.volume_key {
+                Some(key) => ap.set_app_volume(key, f),
+                None => ap.set_master_volume(f),
+            };
+            if let Err(e) = done {
+                log::debug(&format!("music volume: {e}"));
+            }
+        } else if let Some(a) = &self.audio {
             let done = match &self.volume_key {
                 Some(key) => a.set_app_volume(key, f),
                 None => a.set_volume(f),
@@ -698,6 +735,16 @@ impl Panel for MusicPanel {
     }
 
     fn on_open(&mut self, ctx: &mut Ctx) {
+        if let Some(p) = &self.media_provider
+            && self.media_sub.is_none()
+        {
+            self.media_sub = Some(p.subscribe());
+        }
+        if let Some(ap) = &self.audio_provider
+            && self.audio_sub.is_none()
+        {
+            self.audio_sub = Some(ap.subscribe());
+        }
         self.maybe_fetch_lyrics(ctx);
         if self.snap.is_none() {
             self.places = empty::places(ctx.dev, &ctx.cfg.music.player, ctx.cfg.taskbar.pinned.as_deref().unwrap_or_default(), ctx.cfg.music.icons_only);
@@ -708,6 +755,21 @@ impl Panel for MusicPanel {
         self.drag = None;
         self.volume_bar = None;
         self.over_volume = false;
+        self.audio_sub = None;
+    }
+
+    fn on_visibility(&mut self, visible: bool) {
+        if let Some(p) = &self.media_provider {
+            if visible {
+                if self.media_sub.is_none() {
+                    self.media_sub = Some(p.subscribe());
+                }
+            } else {
+                self.media_sub = None;
+            }
+        } else if let Some(svc) = &self.svc {
+            svc.set_active(visible);
+        }
     }
 
     fn draw(&mut self, p: &mut Painter, area: RectF, hits: &mut Vec<HitRegion>) {
@@ -809,7 +871,11 @@ impl Panel for MusicPanel {
             }
             Action::Music(m) => {
                 self.drag = None;
-                self.svc.act(*m);
+                if let Some(p) = &self.media_provider {
+                    p.act(*m);
+                } else if let Some(svc) = &self.svc {
+                    svc.act(*m);
+                }
                 self.apply_local(*m);
                 true
             }
@@ -822,11 +888,20 @@ impl Panel for MusicPanel {
                 true
             }
             Action::ToggleMute => {
-                if let (Some(a), Some(v)) = (&self.audio, &mut self.volume) {
+                if let Some(v) = &mut self.volume {
                     let m = !v.1;
-                    let done = match &self.volume_key {
-                        Some(key) => a.set_app_mute(key, m),
-                        None => a.set_speaker_mute(m),
+                    let done = if let Some(ap) = &self.audio_provider {
+                        match &self.volume_key {
+                            Some(key) => ap.set_app_mute(key, m),
+                            None => ap.set_master_mute(m),
+                        }
+                    } else if let Some(a) = &self.audio {
+                        match &self.volume_key {
+                            Some(key) => a.set_app_mute(key, m).map_err(|e| e.to_string()),
+                            None => a.set_speaker_mute(m).map_err(|e| e.to_string()),
+                        }
+                    } else {
+                        Ok(())
                     };
                     match done {
                         Ok(()) => v.1 = m,
@@ -1394,5 +1469,93 @@ mod tests {
                 m.draw(p, area, hits);
             });
         }
+    }
+
+    #[test]
+    fn shared_media_and_audio_providers_avoid_duplicate_service_and_suspend_when_hidden() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockMedia {
+            subs: Arc<AtomicUsize>,
+            actions: Arc<Mutex<Vec<MusicAction>>>,
+        }
+        struct MockAudio {
+            subs: Arc<AtomicUsize>,
+            last_vol: Arc<Mutex<Option<f32>>>,
+        }
+        struct Guard(Arc<AtomicUsize>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        impl MediaProvider for MockMedia {
+            fn subscribe(&self) -> Box<dyn Any + Send + Sync> {
+                self.subs.fetch_add(1, Ordering::SeqCst);
+                Box::new(Guard(Arc::clone(&self.subs)))
+            }
+            fn on_update(&self, _cb: Arc<dyn Fn(Option<MediaSnapshot>) + Send + Sync>) -> Option<Box<dyn Any + Send + Sync>> {
+                None
+            }
+            fn snapshot(&self) -> Option<MediaSnapshot> {
+                Some(MediaSnapshot { title: "Shared Song".into(), playing: true, ..Default::default() })
+            }
+            fn act(&self, action: MusicAction) {
+                self.actions.lock().unwrap().push(action);
+            }
+            fn set_player(&self, _player: &str) {}
+        }
+        impl AudioProvider for MockAudio {
+            fn subscribe(&self) -> Box<dyn Any + Send + Sync> {
+                self.subs.fetch_add(1, Ordering::SeqCst);
+                Box::new(Guard(Arc::clone(&self.subs)))
+            }
+            fn master_volume(&self) -> Option<(f32, bool)> {
+                Some((0.42, false))
+            }
+            fn set_master_volume(&self, level: f32) -> Result<(), String> {
+                *self.last_vol.lock().unwrap() = Some(level);
+                Ok(())
+            }
+            fn set_master_mute(&self, _muted: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn set_app_volume(&self, _exe: &str, _level: f32) -> Result<(), String> {
+                Ok(())
+            }
+            fn set_app_mute(&self, _exe: &str, _muted: bool) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let m_subs = Arc::new(AtomicUsize::new(0));
+        let a_subs = Arc::new(AtomicUsize::new(0));
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let last_vol = Arc::new(Mutex::new(None));
+        let (tx, _rx) = EventSender::new(Default::default());
+
+        let mut panel = MusicPanel::with_providers(
+            tx,
+            Some(Arc::new(MockMedia { subs: Arc::clone(&m_subs), actions: Arc::clone(&actions) })),
+            Some(Arc::new(MockAudio { subs: Arc::clone(&a_subs), last_vol: Arc::clone(&last_vol) })),
+        );
+        assert!(panel.svc.is_none());
+        assert_eq!(m_subs.load(Ordering::SeqCst), 1);
+        assert_eq!(panel.snap.as_ref().map(|s| s.title.as_str()), Some("Shared Song"));
+
+        panel.refresh_volume();
+        assert_eq!(panel.volume, Some((0.42, false)));
+        panel.apply_volume(0.75);
+        assert_eq!(*last_vol.lock().unwrap(), Some(0.75));
+
+        panel.on_visibility(false);
+        assert_eq!(m_subs.load(Ordering::SeqCst), 0);
+        panel.on_visibility(true);
+        assert_eq!(m_subs.load(Ordering::SeqCst), 1);
+
+        drop(panel);
+        assert_eq!(m_subs.load(Ordering::SeqCst), 0);
+        assert_eq!(a_subs.load(Ordering::SeqCst), 0);
     }
 }

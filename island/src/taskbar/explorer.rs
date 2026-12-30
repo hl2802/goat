@@ -240,6 +240,7 @@ pub fn restore(m: &Marker, docks: &[RectI]) {
 
 /// At start: a marker left by a run that didn't end cleanly means Windows'
 /// bar may still be hidden; put it back before anything else.
+#[cfg(any(test, feature = "standalone"))]
 pub fn recover_at_startup() {
     if let Some(m) = read_marker() {
         log::debug("taskbar: restoring Windows' taskbar left hidden by an earlier run");

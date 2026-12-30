@@ -1,6 +1,7 @@
 //! Putting the app in its folder, taking its place in an update, and
 //! removing it. Only for this account: nothing here needs an administrator.
 
+#[cfg(any(test, feature = "standalone"))]
 use crate::i18n::{tr, trf};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -9,27 +10,45 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[cfg(any(test, feature = "standalone"))]
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile};
+#[cfg(any(test, feature = "standalone"))]
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+use windows::Win32::System::Com::CoTaskMemFree;
+#[cfg(any(test, feature = "standalone"))]
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, REG_SZ, RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW};
+#[cfg(any(test, feature = "standalone"))]
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject};
-use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_Programs, IShellLinkW, IsUserAnAdmin, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellLink};
+#[cfg(any(test, feature = "standalone"))]
+use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_Programs, IShellLinkW, IsUserAnAdmin, ShellLink};
+use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+#[cfg(any(test, feature = "standalone"))]
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, PostMessageW};
-use windows::core::{GUID, HSTRING, Interface, PCWSTR, w};
+use windows::core::GUID;
+#[cfg(any(test, feature = "standalone"))]
+use windows::core::{HSTRING, Interface, PCWSTR, w};
 
+#[cfg(any(test, feature = "standalone"))]
 use super::identity::{self, Outcome};
+#[cfg(any(test, feature = "standalone"))]
 use crate::events::WM_APP_QUIT;
 use crate::log;
+#[cfg(any(test, feature = "standalone"))]
 use crate::window::overlay::CLASS_NAME;
 
+#[cfg(any(test, feature = "standalone"))]
 pub const EXE: &str = "goat.exe";
+#[cfg(any(test, feature = "standalone"))]
 const NEW: &str = "goat.new";
 /// What an update took the place of.
 const OLD: &str = "goat.old";
+#[cfg(any(test, feature = "standalone"))]
 const NAME: &str = "goat";
 /// How Windows' list of apps knows it.
+#[cfg(any(test, feature = "standalone"))]
 const APPS_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\goat");
 /// The app has this long to end by itself.
+#[cfg(any(test, feature = "standalone"))]
 const ENDING: Duration = Duration::from_secs(10);
 
 pub fn known(folder: &GUID) -> Option<PathBuf> {
@@ -42,6 +61,7 @@ pub fn known(folder: &GUID) -> Option<PathBuf> {
 }
 
 /// Where it was installed before.
+#[cfg(any(test, feature = "standalone"))]
 fn installed() -> Option<PathBuf> {
     let mut buf = [0u16; 1024];
     let mut len = size_of_val(&buf) as u32;
@@ -50,23 +70,27 @@ fn installed() -> Option<PathBuf> {
     (r.is_ok() && n > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..n])))
 }
 
+#[cfg(any(test, feature = "standalone"))]
 pub fn default_dir() -> PathBuf {
     let usual = || known(&FOLDERID_LocalAppData).unwrap_or_else(|| PathBuf::from(r"C:\")).join(r"Programs\goat");
     installed().filter(|d| d.is_absolute()).unwrap_or_else(usual)
 }
 
 /// A folder of its own in the one picked.
+#[cfg(any(test, feature = "standalone"))]
 pub fn folder_in(picked: &Path) -> PathBuf {
     let own = picked.file_name().is_some_and(|n| n.eq_ignore_ascii_case(NAME)) || picked.join(EXE).is_file();
     if own { picked.into() } else { picked.join(NAME) }
 }
 
 /// Ends the running app, wherever it was started from.
+#[cfg(any(test, feature = "standalone"))]
 fn quit_running() -> Result<(), String> {
     let Ok(app) = (unsafe { FindWindowW(CLASS_NAME, None) }) else { return Ok(()) };
     end(app).map_err(|e| trf("goat is still running and couldn't be closed: {}", &[&e]))
 }
 
+#[cfg(any(test, feature = "standalone"))]
 fn end(app: HWND) -> windows::core::Result<()> {
     unsafe {
         let mut pid = 0;
@@ -90,6 +114,7 @@ fn end(app: HWND) -> windows::core::Result<()> {
 
 /// Lays `program` ready in `dir`. Whatever is wrong with the folder shows
 /// here, before the running app is closed.
+#[cfg(any(test, feature = "standalone"))]
 fn stage(program: &[u8], dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join(NEW), program)
@@ -97,11 +122,13 @@ fn stage(program: &[u8], dir: &Path) -> io::Result<()> {
 
 /// Makes what `stage` laid there the app. One that is there (or still
 /// running) is moved aside first, and comes back if anything goes wrong.
+#[cfg(any(test, feature = "standalone"))]
 fn swap(dir: &Path) -> io::Result<()> {
     swap_to(&dir.join(EXE))
 }
 
 /// The same for a program that may have another name (a portable copy).
+#[cfg(any(test, feature = "standalone"))]
 fn swap_to(exe: &Path) -> io::Result<()> {
     let (new, old) = (exe.with_file_name(NEW), exe.with_file_name(OLD));
     // A virus scanner or the program's last moments can hold it.
@@ -148,6 +175,7 @@ pub fn tidy(dir: &Path) {
 
 /// This program, as the app or as a setup. Read and written, not copied: the
 /// mark of a download would go along.
+#[cfg(any(test, feature = "standalone"))]
 fn this_as(app: bool) -> Result<Vec<u8>, String> {
     let bytes = std::env::current_exe().and_then(std::fs::read).map_err(|e| trf("This file can't be read: {}", &[&e]))?;
     identity::belonging(&bytes, app)
@@ -157,6 +185,7 @@ fn this_as(app: bool) -> Result<Vec<u8>, String> {
 /// portable copies up to 1.3.0 are: Windows never gave those their identity,
 /// however often they were set up (#253). Whether it changed anything; the
 /// new one counts from the next start on.
+#[cfg(test)]
 pub fn become_app(exe: &Path) -> Result<bool, String> {
     let now = std::fs::read(exe).map_err(|e| trf("This file can't be read: {}", &[&e]))?;
     let app = identity::belonging(&now, true)?;
@@ -168,6 +197,7 @@ pub fn become_app(exe: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+#[cfg(any(test, feature = "standalone"))]
 pub fn install(dir: &Path, notifications: bool) -> Result<Option<Outcome>, String> {
     let program = this_as(true)?;
     let unfit = |e: io::Error| trf("It couldn't be put in that folder: {}", &[&e]);
@@ -193,6 +223,7 @@ pub fn install(dir: &Path, notifications: bool) -> Result<Option<Outcome>, Strin
 
 /// Takes the place of the app in `dir` and starts it. If that can't be done,
 /// the old one starts again.
+#[cfg(any(test, feature = "standalone"))]
 pub fn update(dir: &Path) -> Result<(), String> {
     if !dir.join(EXE).is_file() {
         return Err(tr("there is no app to update").into());
@@ -212,6 +243,7 @@ pub fn update(dir: &Path) -> Result<(), String> {
 }
 
 /// Starts the app, as the user and not as an administrator.
+#[cfg(any(test, feature = "standalone"))]
 fn start(dir: &Path) -> Result<(), String> {
     let exe = dir.join(EXE);
     let mut run = if unsafe { IsUserAnAdmin() }.as_bool() {
@@ -224,16 +256,19 @@ fn start(dir: &Path) -> Result<(), String> {
     run.current_dir(dir).spawn().map(|_| ()).map_err(|e| trf("It couldn't be started: {}", &[&e]))
 }
 
+#[cfg(any(test, feature = "standalone"))]
 fn write(name: &str, text: &str) -> windows::core::Result<()> {
     let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
     unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, APPS_KEY, &HSTRING::from(name), REG_SZ.0, Some(wide.as_ptr().cast()), size_of_val(&wide[..]) as u32) }.ok()
 }
 
+#[cfg(any(test, feature = "standalone"))]
 fn write_number(name: &str, n: u32) -> windows::core::Result<()> {
     unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, APPS_KEY, &HSTRING::from(name), REG_DWORD.0, Some((&raw const n).cast()), 4) }.ok()
 }
 
 /// Into Windows' list of installed apps.
+#[cfg(any(test, feature = "standalone"))]
 fn list(dir: &Path, size: usize) -> windows::core::Result<()> {
     let exe = dir.join(EXE);
     write("DisplayName", NAME)?;
@@ -247,11 +282,13 @@ fn list(dir: &Path, size: usize) -> windows::core::Result<()> {
     write_number("NoRepair", 1)
 }
 
+#[cfg(any(test, feature = "standalone"))]
 fn shortcut_file() -> Option<PathBuf> {
     known(&FOLDERID_Programs).map(|d| d.join("goat.lnk"))
 }
 
 /// In the Start menu. The app has no window to show, so it opens Settings.
+#[cfg(any(test, feature = "standalone"))]
 fn shortcut(dir: &Path) -> windows::core::Result<()> {
     let Some(file) = shortcut_file() else { return Ok(()) };
     unsafe {
@@ -266,6 +303,7 @@ fn shortcut(dir: &Path) -> windows::core::Result<()> {
 
 /// Started in the folder that is to go: a copy outside of it does the rest.
 /// It stays in the folder for temporary files, which Windows clears.
+#[cfg(any(test, feature = "standalone"))]
 pub fn leave_and_uninstall() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = exe.parent().ok_or("no folder")?;
@@ -315,6 +353,7 @@ pub fn start_setup(exe: &Path, what: &str, dir: &Path) -> Result<(), String> {
 }
 
 /// Takes everything back; settings and history only if `data`.
+#[cfg(any(test, feature = "standalone"))]
 pub fn uninstall(dir: &Path, data: bool) -> Result<(), String> {
     if !dir.join(EXE).is_file() {
         return Err(tr("goat isn't in that folder any more").into());
@@ -337,11 +376,13 @@ pub fn uninstall(dir: &Path, data: bool) -> Result<(), String> {
 }
 
 /// Whether nothing runs or holds it.
+#[cfg(any(test, feature = "standalone"))]
 fn free(exe: &Path) -> io::Result<()> {
     std::fs::OpenOptions::new().write(true).open(exe).map(|_| ())
 }
 
 /// Only what is ours; the folder too, if nothing else is in it.
+#[cfg(any(test, feature = "standalone"))]
 fn remove_files(dir: &Path, data: bool) -> io::Result<()> {
     patiently(|| std::fs::remove_file(dir.join(EXE)))?;
     for left in [OLD, NEW] {

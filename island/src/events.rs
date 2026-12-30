@@ -53,7 +53,6 @@ pub enum AppEvent {
     ConfigChanged,
     /// A bar along a screen edge took, moved or gave back its space.
     WorkArea,
-    ShowRequested,
     /// config.toml failed to parse; the last good config stays active.
     ConfigError(crate::config::ConfigError),
     /// Master volume changed (0..=1).

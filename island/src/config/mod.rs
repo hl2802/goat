@@ -458,6 +458,33 @@ pub struct ClipboardCfg {
     pub skip_apps: Vec<String>,
 }
 
+impl ClipboardCfg {
+    pub const MAX_ITEMS_CAP: usize = 2_000;
+
+    pub fn clamped_max_items(&self) -> usize {
+        self.max_items.clamp(1, Self::MAX_ITEMS_CAP)
+    }
+
+    pub fn sync_enabled(&mut self, enabled: bool) -> bool {
+        if self.enabled == enabled {
+            return false;
+        }
+        self.enabled = enabled;
+        true
+    }
+
+    pub fn normalized_skip_apps(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for app in &self.skip_apps {
+            let trimmed = app.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+}
+
 impl Default for ClipboardCfg {
     fn default() -> Self {
         Self { enabled: true, max_items: 200, capture_private: false, paste_on_click: true, skip_apps: Vec::new() }
@@ -1515,5 +1542,29 @@ dodge = \"off\"").unwrap().island.dodge, Dodge::Off);
     fn show_on_notification_defaults_off_and_parses() {
         assert!(!parse("").unwrap().taskbar.show_on_notification);
         assert!(parse("[taskbar]\nshow_on_notification = true\n").unwrap().taskbar.show_on_notification);
+    }
+
+    #[test]
+    fn clipboard_cfg_defaults_private_off_clamps_and_normalizes_skip_apps() {
+        let mut cfg = parse("").unwrap().clipboard;
+        assert!(cfg.enabled);
+        assert!(!cfg.capture_private);
+        assert_eq!(cfg.max_items, 200);
+        assert_eq!(cfg.clamped_max_items(), 200);
+        assert!(cfg.paste_on_click);
+        assert!(cfg.skip_apps.is_empty());
+
+        cfg.max_items = 0;
+        assert_eq!(cfg.clamped_max_items(), 1);
+        cfg.max_items = 99_999;
+        assert_eq!(cfg.clamped_max_items(), ClipboardCfg::MAX_ITEMS_CAP);
+
+        assert!(cfg.sync_enabled(false));
+        assert!(!cfg.sync_enabled(false));
+
+        let parsed = parse("[clipboard]\ncapture_private = true\nskip_apps = [\" 1Password.exe \", \"1password.exe\", \"\", \"KeePass.exe\"]\n").unwrap().clipboard;
+        assert!(parsed.capture_private);
+        assert_eq!(parsed.normalized_skip_apps(), vec!["1Password.exe".to_string(), "KeePass.exe".to_string()]);
+        assert!(parse("[clipboard]\nunknown_key = true\n").is_err());
     }
 }

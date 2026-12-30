@@ -246,6 +246,7 @@ pub fn popups_suppressed_now() -> bool {
 }
 
 /// The Windows Quiet Hours profile name for turning Do Not Disturb on or off.
+#[cfg(test)]
 pub fn quiet_hours_profile(on: bool) -> &'static str {
     if on { PROFILE_PRIORITY_ONLY } else { PROFILE_UNRESTRICTED }
 }

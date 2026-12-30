@@ -2,20 +2,102 @@
 //! user asked for (lyrics, weather, wallpapers). No cookies and nothing in
 //! Windows' web cache; what is kept, the callers keep in the data folder.
 
-use windows::Foundation::Uri;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use windows::Foundation::{
+    AsyncOperationCompletedHandler, AsyncOperationWithProgressCompletedHandler, AsyncStatus, IAsyncOperation, IAsyncOperationWithProgress, Uri,
+};
 use windows::Storage::Streams::{DataReader, InputStreamOptions};
+use windows::Win32::Foundation::{ERROR_TIMEOUT, E_INVALIDARG};
 use windows::Web::Http::Filters::{HttpBaseProtocolFilter, HttpCacheReadBehavior, HttpCacheWriteBehavior, HttpCookieUsageBehavior};
 use windows::Web::Http::{HttpClient, HttpCompletionOption};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows::core::{HSTRING, Result};
+use windows::core::{Error, HSTRING, Interface, Result, RuntimeType};
 
 use crate::log;
 
 const USER_AGENT: &str = "goat";
-/// Larger answers are refused.
-const MAX_BYTES: u32 = 40 * 1024 * 1024;
-/// The most a JSON answer may be.
-const MAX_JSON: u32 = 4 * 1024 * 1024;
+/// Larger answers are refused (40 MiB).
+pub const MAX_BYTES: u32 = 40 * 1024 * 1024;
+/// The most a JSON answer may be (4 MiB).
+pub const MAX_JSON: u32 = 4 * 1024 * 1024;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Rejects empty, non-HTTPS, whitespace-containing, or hostless URLs before
+/// creating a `Uri` or issuing a network request.
+pub fn is_https_url(url: &str) -> bool {
+    if url.chars().any(char::is_control) {
+        return false;
+    }
+    let t = url.trim();
+    if t.is_empty() || t.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some(rest) = t.get(..8).filter(|p| p.eq_ignore_ascii_case("https://")).map(|_| &t[8..]) else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty() && !host.starts_with(':')
+}
+
+fn effective_cap(most: u32) -> u32 {
+    most.min(MAX_BYTES)
+}
+
+fn timeout_error() -> Error {
+    Error::from_hresult(ERROR_TIMEOUT.into())
+}
+
+fn wait_bounded<T>(rx: &mpsc::Receiver<T>, timeout: Duration) -> std::result::Result<T, ()> {
+    if timeout.is_zero() {
+        return rx.try_recv().map_err(|_| ());
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(v) => Ok(v),
+        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => Err(()),
+    }
+}
+
+fn await_progress<T, P>(op: &IAsyncOperationWithProgress<T, P>, timeout: Duration) -> Result<T>
+where
+    T: RuntimeType + 'static,
+    P: RuntimeType + 'static,
+{
+    let (tx, rx) = mpsc::sync_channel(1);
+    op.SetCompleted(&AsyncOperationWithProgressCompletedHandler::new(move |_, status| {
+        let _ = tx.try_send(status);
+        Ok(())
+    }))?;
+    match wait_bounded(&rx, timeout) {
+        Ok(AsyncStatus::Completed) | Ok(_) => op.GetResults(),
+        Err(()) => {
+            let _ = op.Cancel();
+            Err(timeout_error())
+        }
+    }
+}
+
+fn await_op<T>(op: &IAsyncOperation<T>, timeout: Duration) -> Result<T>
+where
+    T: RuntimeType + 'static,
+{
+    let (tx, rx) = mpsc::sync_channel(1);
+    op.SetCompleted(&AsyncOperationCompletedHandler::new(move |_, status| {
+        let _ = tx.try_send(status);
+        Ok(())
+    }))?;
+    match wait_bounded(&rx, timeout) {
+        Ok(AsyncStatus::Completed) | Ok(_) => op.GetResults(),
+        Err(()) => {
+            let _ = op.Cancel();
+            Err(timeout_error())
+        }
+    }
+}
 
 /// JSON in UTF-8, with or without a byte-order mark in front.
 fn parse_json(body: &[u8]) -> Option<serde_json::Value> {
@@ -51,28 +133,51 @@ impl Net {
         self.bytes_up_to(url, MAX_BYTES)
     }
 
-    /// The answer's bytes, when there are at most `most` of them.
+    /// The answer's bytes, when there are at most `most.min(MAX_BYTES)` of them.
     pub fn bytes_up_to(&self, url: &str, most: u32) -> Result<Option<Vec<u8>>> {
-        // Only the headers first: the body is read below, a piece at a time.
-        let resp = self.0.GetWithOptionAsync(&Uri::CreateUri(&HSTRING::from(url))?, HttpCompletionOption::ResponseHeadersRead)?.join()?;
+        if !is_https_url(url) {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        let cap = effective_cap(most);
+        let uri = Uri::CreateUri(&HSTRING::from(url.trim()))?;
+        if !uri.SchemeName()?.to_string_lossy().eq_ignore_ascii_case("https") {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        let deadline = Instant::now() + TOTAL_TIMEOUT;
+        // Only the headers first: the body is read below, a piece at a time, with bounded waits.
+        let req = self.0.GetWithOptionAsync(&uri, HttpCompletionOption::ResponseHeadersRead)?;
+        let resp = await_progress(&req, CONNECT_TIMEOUT)?;
+        if let Ok(msg) = resp.RequestMessage()
+            && let Ok(final_uri) = msg.RequestUri()
+            && !final_uri.SchemeName()?.to_string_lossy().eq_ignore_ascii_case("https")
+        {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
         if !resp.IsSuccessStatusCode()? {
             return Ok(None);
         }
         // Refused before reading, when the server says how long it is.
         let said = resp.Content()?.Headers()?.ContentLength().ok().and_then(|n| n.Value().ok());
-        if said.is_some_and(|n| n > u64::from(most)) {
+        if said.is_some_and(|n| n > u64::from(cap)) {
             return Ok(None);
         }
-        let reader = DataReader::CreateDataReader(&resp.Content()?.ReadAsInputStreamAsync()?.join()?)?;
+        let stream_op = resp.Content()?.ReadAsInputStreamAsync()?;
+        let stream = await_progress(&stream_op, deadline.saturating_duration_since(Instant::now()).min(STREAM_TIMEOUT))?;
+        let reader = DataReader::CreateDataReader(&stream)?;
         reader.SetInputStreamOptions(InputStreamOptions::Partial)?;
         read_capped(
             || {
-                let n = reader.LoadAsync(PIECE)?.join()?;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(timeout_error());
+                }
+                let load_op: IAsyncOperation<u32> = reader.LoadAsync(PIECE)?.cast()?;
+                let n = await_op(&load_op, remaining.min(STREAM_TIMEOUT))?;
                 let mut piece = vec![0u8; n as usize];
                 reader.ReadBytes(&mut piece)?;
                 Ok(piece)
             },
-            most,
+            cap,
         )
     }
 }
@@ -151,5 +256,35 @@ mod tests {
     fn query_values_are_percent_encoded() {
         assert_eq!(url_encode("AC/DC & Me ü"), "AC%2FDC%20%26%20Me%20%C3%BC");
         assert_eq!(url_encode("a-b_c.d~"), "a-b_c.d~");
+    }
+
+    #[test]
+    fn https_scheme_size_limits_and_timeout_guards_work() {
+        assert_eq!(MAX_JSON, 4 * 1024 * 1024);
+        assert_eq!(MAX_BYTES, 40 * 1024 * 1024);
+        assert_eq!(effective_cap(MAX_BYTES + 1024), MAX_BYTES);
+        assert_eq!(effective_cap(MAX_JSON), MAX_JSON);
+
+        assert!(is_https_url("https://api.open-meteo.com/v1/forecast"));
+        for bad in [
+            "",
+            "http://example.com/a",
+            "file:///C:/secret.txt",
+            "javascript:alert(1)",
+            "https://",
+            "https:///path",
+            "https://:8443/path",
+            "https://example.com/a b",
+        ] {
+            assert!(!is_https_url(bad), "{bad}");
+        }
+
+        let (_tx, rx) = mpsc::sync_channel::<()>(1);
+        assert_eq!(wait_bounded(&rx, Duration::from_millis(5)), Err(()));
+
+        let net = Net::new().unwrap();
+        assert!(net.bytes_up_to("http://example.com/test", 1024).is_err());
+        assert!(net.bytes_up_to("file:///C:/Windows/win.ini", 1024).is_err());
+        assert!(net.json("http://example.com/test.json").is_err());
     }
 }
