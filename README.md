@@ -150,7 +150,7 @@ Bản mới nằm trong `target\fast`. Lệnh build giữ nguyên bản có sẵ
 
 Dịch vụ ký số miễn phí được cung cấp bởi [SignPath.io](https://signpath.io/), chứng chỉ từ [SignPath Foundation](https://signpath.org/) (đang trong quy trình đăng ký/cấu hình cho các bản phát hành chính thức trên [GitHub Releases](https://github.com/hl2802/goat/releases)).
 
-- Chính sách ký số: [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)
+- Chính sách ký số: [CODE_SIGNING.md](CODE_SIGNING.md)
 - Chính sách quyền riêng tư: [PRIVACY.md](PRIVACY.md)
 - Chính sách bảo mật: [SECURITY.md](SECURITY.md)
 

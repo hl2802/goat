@@ -39,4 +39,4 @@
 ### SignPath Foundation Configuration (`production-release` environment)
 - **Secret:** `SIGNPATH_API_TOKEN`
 - **Variables:** `SIGNPATH_ORGANIZATION_ID`, `SIGNPATH_PROJECT_SLUG`, `SIGNPATH_SIGNING_POLICY_SLUG`
-- Policy documentation: [CODE_SIGNING_POLICY.md](../../CODE_SIGNING_POLICY.md), [PRIVACY.md](../../PRIVACY.md), [SECURITY.md](../../SECURITY.md).
+- Policy documentation: [CODE_SIGNING.md](../../CODE_SIGNING.md), [PRIVACY.md](../../PRIVACY.md), [SECURITY.md](../../SECURITY.md).

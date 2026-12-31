@@ -19,6 +19,6 @@ Please include:
 
 ## Release Integrity & Code Signing
 
-- Official release binaries are built exclusively in GitHub Actions and signed via SignPath Foundation as documented in [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
+- Official release binaries are built exclusively in GitHub Actions and signed via SignPath Foundation as documented in [CODE_SIGNING.md](CODE_SIGNING.md).
 - Automatic update installation is disabled (`AUTO_INSTALL_ENABLED=false`) until production signing verification is active.
 - Dependency security audits run via [`.github/workflows/security.yml`](.github/workflows/security.yml).
