@@ -437,6 +437,7 @@ fn rows(l: &mut List, p: Page) {
                 ("Win + V", tr("What you copied")),
                 ("Win + Ctrl + V", tr("Sound")),
                 ("Alt + Tab", tr("Switch windows")),
+                ("Ctrl + Alt + Tab", tr("Mission control")),
                 ("Ctrl + ↵", tr("Open a result as administrator")),
                 ("Esc", tr("Close")),
             ] {
@@ -740,45 +741,42 @@ fn short_url(u: &str) -> String {
 mod tests {
     use super::*;
 
-    fn render_page(st: &State, p: Page) -> Out {
-        use windows::Win32::System::WinRT::*;
-        let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
-        let _queue = unsafe { CreateDispatcherQueueController(queue) };
-        let gfx = goat_compose::Gfx::new().unwrap();
-        let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
-        let mut out = Out::default();
-        gfx.offscreen(900, 1200, 1.0, |painter| {
-            let mut ui = Ui::with_tokens(painter, st, ctx, st.design_tokens(1.0));
-            draw(&mut ui, p);
-            body(&mut ui, p);
-            out = ui.out;
-        })
-        .unwrap();
-        out
-    }
-
     #[test]
     fn settings_pages_include_performance_privacy_and_diagnostics_controls() {
-        let look = goat_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
-        let mut st = State::new(Default::default(), look);
-        st.refresh_capabilities();
+        crate::ui::with_test_gfx(|gfx| {
+            let look = goat_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+            let mut st = State::new(Default::default(), look);
+            st.refresh_capabilities();
+            let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+            let render_page = |p: Page| -> Out {
+                let mut out = Out::default();
+                gfx.offscreen(900, 1200, 1.0, |painter| {
+                    let mut ui = Ui::with_tokens(painter, &st, ctx, st.design_tokens(1.0));
+                    draw(&mut ui, p);
+                    body(&mut ui, p);
+                    out = ui.out;
+                })
+                .unwrap();
+                out
+            };
 
-        let gen = render_page(&st, Page::General);
-        assert!(gen.spots.iter().any(|s| s.label == "Eco" && s.detail == "Performance profile"));
-        assert!(gen.spots.iter().any(|s| s.label == "Presentation" && s.detail == "Performance profile"));
-        assert!(gen.spots.iter().any(|s| s.label == "Adapt automatically"));
+            let gen = render_page(Page::General);
+            assert!(gen.spots.iter().any(|s| s.label == "Eco" && s.detail == "Performance profile"));
+            assert!(gen.spots.iter().any(|s| s.label == "Presentation" && s.detail == "Performance profile"));
+            assert!(gen.spots.iter().any(|s| s.label == "Adapt automatically"));
 
-        let priv_out = render_page(&st, Page::Privacy);
-        assert!(priv_out.spots.iter().any(|s| s.label == "Remember what I copy"));
-        assert!(priv_out.spots.iter().any(|s| matches!(s.act, Act::PauseClipboard)));
-        assert!(priv_out.spots.iter().any(|s| matches!(s.act, Act::ArmPurgeLegacyClipboard(true))));
-        assert!(priv_out.spots.iter().any(|s| s.label == "Record screen time"));
-        assert!(priv_out.spots.iter().any(|s| matches!(s.act, Act::ArmClearScreenTime(true))));
-        assert!(priv_out.spots.iter().any(|s| matches!(s.act, Act::ArmClearCache(true))));
+            let priv_out = render_page(Page::Privacy);
+            assert!(priv_out.spots.iter().any(|s| s.label == "Remember what I copy"));
+            assert!(priv_out.spots.iter().any(|s| matches!(s.act, Act::PauseClipboard)));
+            assert!(priv_out.spots.iter().any(|s| matches!(s.act, Act::ArmPurgeLegacyClipboard(true))));
+            assert!(priv_out.spots.iter().any(|s| s.label == "Record screen time"));
+            assert!(priv_out.spots.iter().any(|s| matches!(s.act, Act::ArmClearScreenTime(true))));
+            assert!(priv_out.spots.iter().any(|s| matches!(s.act, Act::ArmClearCache(true))));
 
-        let diag = render_page(&st, Page::Diagnostics);
-        assert!(diag.spots.iter().any(|s| matches!(s.act, Act::CopyDiagnostics)));
-        assert!(diag.spots.iter().any(|s| s.role == Role::Diagnostic && s.label == "Runtime mode"));
-        assert!(diag.spots.iter().any(|s| s.role == Role::Badge));
+            let diag = render_page(Page::Diagnostics);
+            assert!(diag.spots.iter().any(|s| matches!(s.act, Act::CopyDiagnostics)));
+            assert!(diag.spots.iter().any(|s| s.role == Role::Diagnostic && s.label == "Runtime mode"));
+            assert!(diag.spots.iter().any(|s| s.role == Role::Badge));
+        });
     }
 }

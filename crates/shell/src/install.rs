@@ -1,5 +1,6 @@
 //! Everything written outside the data folder: starting with Windows, the installed copy, and
 //! the connection to Claude Code. All of it belongs to the current user and can be undone.
+use crate::startup::Startup;
 use crate::win::{call, Call};
 use goat_core::i18n::tr;
 use goat_core::store::write_atomic;
@@ -33,16 +34,33 @@ fn wrong(m: impl std::fmt::Display) -> Error {
 
 pub fn autostart() -> bool {
     let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
-    !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some()
+    (!off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some()) || Startup::connect().and_then(|s| s.enabled()).unwrap_or(false)
 }
 pub fn set_autostart(on: bool) -> Done {
-    util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
     if on {
-        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
-    } else {
-        util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
-        Ok(())
+        return enable_startup(&std::env::current_exe().map_err(wrong)?);
     }
+    Startup::connect()?.remove()?;
+    clear_run()
+}
+
+fn enable_startup(path: &Path) -> Done {
+    let startup = Startup::connect()?;
+    startup.register(path)?;
+    if let Err(e) = clear_run() {
+        startup.remove()?;
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn clear_run() -> Done {
+    util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
+    if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() {
+        return Err(wrong("Could not remove the old goat startup entry"));
+    }
+    util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
+    Ok(())
 }
 
 fn folder(var: &str, rest: &str) -> PathBuf {
@@ -95,8 +113,8 @@ pub fn install() -> Done {
     }
     if from != to {
         // From now on Windows starts the installed copy, not the downloaded one.
-        if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() {
-            util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{path}\""))?;
+        if autostart() {
+            enable_startup(&to)?;
         }
         Command::new(&to).spawn().map_err(wrong)?;
     }
@@ -116,6 +134,7 @@ pub fn refresh() {
 
 /// Undo all of it. Settings and lists are deleted only when the user says so.
 pub fn uninstall() -> Done {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let ask = |text: &str, kind| unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(APP), kind | MB_SETFOREGROUND) };
     if ask(tr("Remove goat from this computer?"), MB_YESNO | MB_ICONQUESTION) != IDYES {
         return Ok(());

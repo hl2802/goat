@@ -52,8 +52,9 @@ pub enum Ev {
     Display,
     /// Woke up from sleep.
     Resumed,
-    /// The screen went on or off, or the session was locked or unlocked.
+    /// Power events must never unlock the session.
     Visible(bool),
+    SessionLocked(bool),
     Power,
     Explorer,
     /// Explorer reported that appbar positions changed (`ABN_POSCHANGED`).
@@ -255,8 +256,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 _ => push(Ev::Power),
             },
             WM_WTSSESSION_CHANGE => match w.0 as u32 {
-                WTS_SESSION_LOCK => push(Ev::Visible(false)),
-                WTS_SESSION_UNLOCK => push(Ev::Visible(true)),
+                WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => push(Ev::SessionLocked(true)),
+                WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => push(Ev::SessionLocked(session_locked())),
                 _ => {}
             },
             WM_QUERYENDSESSION => {
@@ -304,6 +305,22 @@ pub fn register() -> Result<()> {
 fn home() -> HSTRING {
     goat_platform::util::data_dir().as_os_str().into()
 }
+fn session_locked() -> bool {
+    unsafe {
+        let mut buffer = windows::core::PWSTR::null();
+        let mut bytes = 0;
+        if WTSQuerySessionInformationW(None, WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut buffer, &mut bytes).is_err() {
+            return true;
+        }
+        let unlocked = !buffer.is_null() && bytes as usize >= size_of::<WTSINFOEXW>() && {
+            let info = &*buffer.0.cast::<WTSINFOEXW>();
+            info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_UNLOCK as i32
+        };
+        WTSFreeMemory(buffer.0.cast());
+        !unlocked
+    }
+}
+
 /// The window that hears about the system. Never shown.
 pub fn host() -> Result<isize> {
     unsafe {
@@ -311,7 +328,8 @@ pub fn host() -> Result<isize> {
         let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, HOST, &home(), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None)?;
         let _ = RegisterShellHookWindow(h);
         let _ = RegisterPowerSettingNotification(h.into(), &windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
-        let _ = WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION);
+        WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION)?;
+        push(Ev::SessionLocked(session_locked()));
         // Another instance may run without our rights, or with more.
         let _ = ChangeWindowMessageFilterEx(h, call_message(), MSGFLT_ALLOW, None);
         goat_platform::clipboard::watch(id(h));

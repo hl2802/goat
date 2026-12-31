@@ -2,7 +2,7 @@
 use crate::image::{self, Pixels};
 use crate::util::{file_stem, hwnd, id, process_path, reg_keys, reg_text, text};
 use crate::Post;
-use goat_core::layout::land;
+use goat_core::layout::{land, CornerSuppression, ShowDesktopEntry};
 use goat_core::{rect, Rect};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -14,7 +14,10 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+use windows::Win32::System::RemoteDesktop::{WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::HiDpi::*;
@@ -113,18 +116,24 @@ fn process_aumid(pid: u32) -> Option<String> {
         r.is_ok().then(|| text(&b))
     }
 }
-fn owner_of(h: HWND) -> Owner {
+fn effective_pid(h: HWND) -> u32 {
     unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(h, Some(&mut pid));
+        let mut p = pid(h);
         // Store apps live inside a frame that belongs to someone else.
         if class(h) == "ApplicationFrameWindow" {
             if let Ok(c) = FindWindowExW(Some(h), None, w!("Windows.UI.Core.CoreWindow"), None) {
-                GetWindowThreadProcessId(c, Some(&mut pid));
+                let inner = pid(c);
+                if inner != 0 {
+                    p = inner;
+                }
             }
         }
-        Owner { aumid: window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default(), exe: process_path(pid).unwrap_or_default(), pid }
+        p
     }
+}
+fn owner_of(h: HWND) -> Owner {
+    let pid = effective_pid(h);
+    Owner { aumid: window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default(), exe: process_path(pid).unwrap_or_default(), pid }
 }
 
 impl Lister {
@@ -288,8 +297,19 @@ pub fn landing(h: isize, x: i32, y: i32) -> Option<Landing> {
 /// Move it there. `false` when Windows does not allow it, because the program
 /// runs as administrator. A program that hangs moves when it is back.
 pub fn move_to(h: isize, l: &Landing) -> bool {
+    if !is_window_alive(h) || shell_overlay(h) {
+        return false;
+    }
+    let w = hwnd(h);
+    let owner_pid = pid(w);
+    let inner_pid = effective_pid(w);
+    if !ProcessActionPolicy::allows_pid(owner_pid)
+        || (inner_pid != owner_pid && !ProcessActionPolicy::allows_pid(inner_pid))
+    {
+        return false;
+    }
     unsafe {
-        let (w, r) = (hwnd(h), l.place);
+        let r = l.place;
         if IsIconic(w).as_bool() || IsZoomed(w).as_bool() {
             let p = WINDOWPLACEMENT {
                 length: size_of::<WINDOWPLACEMENT>() as u32,
@@ -342,6 +362,404 @@ pub fn resize(h: isize, up: bool) {
 }
 pub fn is_window_alive(h: isize) -> bool {
     h != 0 && unsafe { IsWindow(Some(hwnd(h))).as_bool() }
+}
+
+/// Returns `true` for invalid, cloaked, or display-affinity-protected windows (DRM/capture-excluded).
+pub fn protected(h: isize) -> bool {
+    if !is_window_alive(h) {
+        return true;
+    }
+    let w = hwnd(h);
+    if cloaked(w) {
+        return true;
+    }
+    let mut affinity = 0u32;
+    unsafe { GetWindowDisplayAffinity(w, &mut affinity).is_ok() && affinity != WDA_NONE.0 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtualDesktopInfo {
+    pub on_current: bool,
+    pub desktop_id: [u8; 16],
+}
+
+fn guid_to_bytes(g: GUID) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&g.data1.to_le_bytes());
+    out[4..6].copy_from_slice(&g.data2.to_le_bytes());
+    out[6..8].copy_from_slice(&g.data3.to_le_bytes());
+    out[8..16].copy_from_slice(&g.data4);
+    out
+}
+
+struct ComStaGuard(bool);
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Queries the public `IVirtualDesktopManager` interface for `h` without undocumented COM.
+pub fn virtual_desktop(h: isize) -> Option<VirtualDesktopInfo> {
+    if !is_window_alive(h) {
+        return None;
+    }
+    let _com = ComStaGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
+    unsafe {
+        let mgr: IVirtualDesktopManager = CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER).ok()?;
+        let w = hwnd(h);
+        let on_current = mgr.IsWindowOnCurrentVirtualDesktop(w).ok()?.as_bool();
+        let desktop_id = guid_to_bytes(mgr.GetWindowDesktopId(w).ok()?);
+        Some(VirtualDesktopInfo { on_current, desktop_id })
+    }
+}
+
+/// Queries `IsWindowOnCurrentVirtualDesktop` for a slice of windows while acquiring COM and
+/// `IVirtualDesktopManager` once.
+pub fn virtual_desktop_batch(hwnds: &[isize]) -> HashMap<isize, bool> {
+    let mut out = HashMap::new();
+    if hwnds.is_empty() {
+        return out;
+    }
+    let _com = ComStaGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
+    let Ok(mgr): Result<IVirtualDesktopManager> = (unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER) }) else {
+        return out;
+    };
+    out.reserve(hwnds.len());
+    for &h in hwnds {
+        if !is_window_alive(h) {
+            continue;
+        }
+        if let Ok(on_current) = unsafe { mgr.IsWindowOnCurrentVirtualDesktop(hwnd(h)) } {
+            out.insert(h, on_current.as_bool());
+        }
+    }
+    out
+}
+
+pub fn eligible_to_snap(h: isize) -> bool {
+    if !is_window_alive(h) {
+        return false;
+    }
+    let w = hwnd(h);
+    if cloaked(w) || protected(h) || shell_overlay(h) || fullscreen(h).is_some() || !on_taskbar(w) {
+        return false;
+    }
+    let style = WINDOW_STYLE(unsafe { GetWindowLongW(w, GWL_STYLE) } as u32);
+    if style.contains(WS_CHILD) || style.contains(WS_DISABLED) || !style.contains(WS_THICKFRAME) {
+        return false;
+    }
+    ProcessActionPolicy::allows_pid(effective_pid(w))
+}
+
+fn window_edges(w: HWND) -> [f32; 4] {
+    unsafe {
+        if IsIconic(w).as_bool() || IsZoomed(w).as_bool() {
+            return [0.0; 4];
+        }
+        let mut r = RECT::default();
+        let mut q = RECT::default();
+        if GetWindowRect(w, &mut r).is_ok() && DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut q as *mut _ as _, size_of::<RECT>() as u32).is_ok() {
+            return [q.left - r.left, q.top - r.top, r.right - q.right, r.bottom - q.bottom].map(|e| e.max(0) as f32);
+        }
+    }
+    [0.0; 4]
+}
+
+fn monitor_dpi(m: HMONITOR) -> u32 {
+    let (mut x, mut y) = (96u32, 96u32);
+    unsafe {
+        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+    }
+    x
+}
+
+pub fn window_seen_rect(h: isize) -> Option<Rect> {
+    if !is_window_alive(h) {
+        return None;
+    }
+    let w = hwnd(h);
+    unsafe {
+        let mut q = RECT::default();
+        if DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut q as *mut _ as _, size_of::<RECT>() as u32).is_ok() || GetWindowRect(w, &mut q).is_ok() {
+            Some(from(q))
+        } else {
+            None
+        }
+    }
+}
+
+fn apply_seen_rect(w: HWND, target_seen: Rect) -> bool {
+    if !target_seen.x.is_finite()
+        || !target_seen.y.is_finite()
+        || !target_seen.w.is_finite()
+        || !target_seen.h.is_finite()
+        || target_seen.w <= 0.0
+        || target_seen.h <= 0.0
+    {
+        return false;
+    }
+    if hung(id(w)) {
+        return false;
+    }
+    unsafe {
+        let was_mon = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
+        let to_rect = RECT {
+            left: target_seen.x.round() as i32,
+            top: target_seen.y.round() as i32,
+            right: target_seen.right().round() as i32,
+            bottom: target_seen.bottom().round() as i32,
+        };
+        let to_mon = MonitorFromRect(&to_rect, MONITOR_DEFAULTTONEAREST);
+        let passes = if monitor_dpi(was_mon) != monitor_dpi(to_mon) { 2 } else { 1 };
+        for _ in 0..passes {
+            let [l, t, r, b] = window_edges(w);
+            let place = rect(target_seen.x - l, target_seen.y - t, target_seen.w + l + r, target_seen.h + t + b);
+            if SetWindowPos(
+                w,
+                None,
+                place.x.round() as i32,
+                place.y.round() as i32,
+                place.w.round() as i32,
+                place.h.round() as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .is_err()
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub fn snap_window(h: isize, target_seen: Rect) -> Option<(Rect, Rect)> {
+    if !eligible_to_snap(h) {
+        return None;
+    }
+    let w = hwnd(h);
+    let pre_seen = if unsafe { IsIconic(w).as_bool() } {
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if unsafe { GetWindowPlacement(w, &mut p).is_ok() } {
+            from(p.rcNormalPosition)
+        } else {
+            window_seen_rect(h)?
+        }
+    } else {
+        window_seen_rect(h)?
+    };
+    unsafe {
+        if IsZoomed(w).as_bool() || IsIconic(w).as_bool() {
+            let _ = ShowWindow(w, SW_RESTORE);
+        }
+    }
+    if !apply_seen_rect(w, target_seen) {
+        return None;
+    }
+    let applied_seen = window_seen_rect(h).unwrap_or(target_seen);
+    Some((pre_seen, applied_seen))
+}
+
+pub fn restore_window_rect(h: isize, target_seen: Rect) -> bool {
+    if !is_window_alive(h) || protected(h) || shell_overlay(h) {
+        return false;
+    }
+    let w = hwnd(h);
+    if !ProcessActionPolicy::allows_pid(effective_pid(w)) {
+        return false;
+    }
+    unsafe {
+        if IsZoomed(w).as_bool() || IsIconic(w).as_bool() {
+            let _ = ShowWindow(w, SW_RESTORE);
+        }
+    }
+    apply_seen_rect(w, target_seen)
+}
+
+pub fn is_topmost(h: isize) -> bool {
+    if !is_window_alive(h) {
+        return false;
+    }
+    let ex = WINDOW_EX_STYLE(unsafe { GetWindowLongW(hwnd(h), GWL_EXSTYLE) } as u32);
+    ex.contains(WS_EX_TOPMOST)
+}
+
+pub fn set_topmost(h: isize, on: bool) -> bool {
+    if !is_window_alive(h) || shell_overlay(h) {
+        return false;
+    }
+    let w = hwnd(h);
+    if !ProcessActionPolicy::allows_pid(effective_pid(w)) {
+        return false;
+    }
+    let insert_after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    unsafe { SetWindowPos(w, Some(insert_after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).is_ok() }
+}
+
+fn window_process_identity(w: HWND) -> Option<crate::util::ProcessIdentity> {
+    crate::util::process_identity(effective_pid(w))
+}
+
+pub fn collect_show_desktop_targets() -> Vec<ShowDesktopEntry> {
+    unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
+        unsafe { (*(l.0 as *mut Vec<HWND>)).push(h) };
+        true.into()
+    }
+    let mut all: Vec<HWND> = Vec::with_capacity(256);
+    unsafe {
+        let _ = EnumWindows(Some(add), LPARAM(&mut all as *mut _ as isize));
+    }
+    let mut out = Vec::new();
+    for w in all {
+        let h = id(w);
+        if !on_taskbar(w) || unsafe { IsIconic(w).as_bool() } || protected(h) || shell_overlay(h) || title(h).is_empty() {
+            continue;
+        }
+        let Some(ident) = window_process_identity(w) else {
+            continue;
+        };
+        if !ProcessActionPolicy::allows_identity(ident) {
+            continue;
+        }
+        out.push(ShowDesktopEntry { hwnd: h, pid: ident.pid, create_time: ident.create_time });
+    }
+    out
+}
+
+pub fn minimize_show_desktop_targets(targets: &[ShowDesktopEntry]) -> Vec<ShowDesktopEntry> {
+    let mut minimized = Vec::new();
+    for &entry in targets {
+        if !is_window_alive(entry.hwnd) || protected(entry.hwnd) || shell_overlay(entry.hwnd) {
+            continue;
+        }
+        let w = hwnd(entry.hwnd);
+        if unsafe { IsIconic(w).as_bool() } {
+            continue;
+        }
+        let Some(ident) = window_process_identity(w) else {
+            continue;
+        };
+        if ident.pid != entry.pid || ident.create_time != entry.create_time || !ProcessActionPolicy::allows_identity(ident) {
+            continue;
+        }
+        if let Some(handle) = crate::util::open_verified(ident, PROCESS_QUERY_LIMITED_INFORMATION) {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        } else {
+            continue;
+        }
+        minimize(entry.hwnd);
+        minimized.push(entry);
+    }
+    minimized
+}
+
+pub fn restore_show_desktop_targets(targets: &[ShowDesktopEntry]) -> usize {
+    let mut restored = 0usize;
+    for &entry in targets {
+        if !is_window_alive(entry.hwnd) || shell_overlay(entry.hwnd) {
+            continue;
+        }
+        let w = hwnd(entry.hwnd);
+        if !unsafe { IsIconic(w).as_bool() } {
+            continue;
+        }
+        let Some(ident) = window_process_identity(w) else {
+            continue;
+        };
+        if ident.pid != entry.pid || ident.create_time != entry.create_time || !ProcessActionPolicy::allows_identity(ident) {
+            continue;
+        }
+        let ok = unsafe { ShowWindowAsync(w, SW_RESTORE).as_bool() || PostMessageW(Some(w), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0)).is_ok() };
+        if ok {
+            restored += 1;
+        }
+    }
+    restored
+}
+
+fn is_session_locked() -> bool {
+    unsafe {
+        let mut ptr = PWSTR::null();
+        let mut bytes = 0u32;
+        if WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut ptr, &mut bytes).is_err() {
+            return false;
+        }
+        let locked = if !ptr.is_null() && bytes as usize >= size_of::<WTSINFOEXW>() {
+            let info = &*(ptr.0 as *const WTSINFOEXW);
+            info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32
+        } else {
+            false
+        };
+        if !ptr.is_null() {
+            WTSFreeMemory(ptr.0 as _);
+        }
+        locked
+    }
+}
+
+fn is_secure_desktop() -> bool {
+    type OpenInputDesktopFn = unsafe extern "system" fn(u32, i32, u32) -> HANDLE;
+    type CloseDesktopFn = unsafe extern "system" fn(HANDLE) -> i32;
+    type GetUserObjectInformationWFn = unsafe extern "system" fn(HANDLE, u32, *mut core::ffi::c_void, u32, *mut u32) -> i32;
+
+    const DF_ALLOWOTHERACCOUNTHOOK: u32 = 0x0001;
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
+    const UOI_NAME: u32 = 2;
+
+    unsafe {
+        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else {
+            return false;
+        };
+        let (Some(open_fn), Some(close_fn), Some(info_fn)) = (
+            GetProcAddress(user32, s!("OpenInputDesktop")),
+            GetProcAddress(user32, s!("CloseDesktop")),
+            GetProcAddress(user32, s!("GetUserObjectInformationW")),
+        ) else {
+            return false;
+        };
+        let open_input: OpenInputDesktopFn = std::mem::transmute(open_fn);
+        let close_desktop: CloseDesktopFn = std::mem::transmute(close_fn);
+        let get_info: GetUserObjectInformationWFn = std::mem::transmute(info_fn);
+
+        let desk = open_input(DF_ALLOWOTHERACCOUNTHOOK, 0, DESKTOP_READOBJECTS);
+        if desk.is_invalid() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut buf = [0u16; 128];
+        let mut needed = 0u32;
+        let ok = get_info(desk, UOI_NAME, buf.as_mut_ptr() as _, (buf.len() * 2) as u32, &mut needed) != 0;
+        let _ = close_desktop(desk);
+        if !ok {
+            return false;
+        }
+        let name = crate::util::text(&buf);
+        !name.eq_ignore_ascii_case("Default")
+    }
+}
+
+pub fn corner_suppression(foreground_hwnd: isize) -> CornerSuppression {
+    let mut clip = RECT::default();
+    let cursor_confined = unsafe {
+        if GetClipCursor(&mut clip).is_ok() {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            vw > 0 && vh > 0 && (clip.left > vx || clip.top > vy || clip.right < vx + vw || clip.bottom < vy + vh)
+        } else {
+            false
+        }
+    };
+    CornerSuppression {
+        fullscreen: fullscreen(foreground_hwnd).is_some(),
+        cursor_confined,
+        rdp_locked: unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 } || is_session_locked(),
+        secure_desktop: is_secure_desktop(),
+    }
 }
 
 /// Politely asks a window to close (`WM_SYSCOMMAND(SC_CLOSE)`, falling back to `WM_CLOSE` if posting fails).
@@ -903,5 +1321,198 @@ mod tests {
             assert!(!is_window_alive(id(w)));
             assert!(!close(id(w)));
         }
+    }
+
+    #[test]
+    fn protected_detects_invalid_cloaked_and_display_affinity_windows() {
+        assert!(protected(0), "invalid HWND must fail closed as protected");
+        unsafe {
+            let w = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("prot test"), WS_POPUP, 0, 0, 120, 80, None, None, None, None).unwrap();
+            assert!(!protected(id(w)));
+            assert!(SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE).is_ok());
+            assert!(protected(id(w)));
+            assert!(SetWindowDisplayAffinity(w, WDA_NONE).is_ok());
+            assert!(!protected(id(w)));
+
+            let cloak: BOOL = true.into();
+            let _ = DwmSetWindowAttribute(w, DWMWA_CLOAK, &cloak as *const _ as _, size_of::<BOOL>() as u32);
+            if cloaked(w) {
+                assert!(protected(id(w)));
+            }
+            DestroyWindow(w).unwrap();
+            assert!(protected(id(w)));
+        }
+    }
+
+    #[test]
+    fn eligible_to_snap_rejects_invalid_shell_disabled_non_resizable_and_protected_windows() {
+        assert!(!eligible_to_snap(0));
+        let shell = unsafe { id(GetShellWindow()) };
+        if shell != 0 {
+            assert!(!eligible_to_snap(shell));
+        }
+        unsafe {
+            let non_resizable = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("no thickframe"), WS_POPUP | WS_VISIBLE, 10, 10, 200, 120, None, None, None, None).unwrap();
+            assert!(!eligible_to_snap(id(non_resizable)));
+            DestroyWindow(non_resizable).unwrap();
+
+            let disabled = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("disabled"), WS_OVERLAPPEDWINDOW | WS_DISABLED | WS_VISIBLE, 10, 10, 200, 120, None, None, None, None).unwrap();
+            assert!(!eligible_to_snap(id(disabled)));
+            DestroyWindow(disabled).unwrap();
+
+            let tool = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("tool"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 10, 10, 200, 120, None, None, None, None).unwrap();
+            assert!(!eligible_to_snap(id(tool)));
+            DestroyWindow(tool).unwrap();
+
+            let resizable = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("snap ok"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 20, 20, 320, 220, None, None, None, None).unwrap();
+            assert!(eligible_to_snap(id(resizable)));
+            assert!(SetWindowDisplayAffinity(resizable, WDA_EXCLUDEFROMCAPTURE).is_ok());
+            assert!(!eligible_to_snap(id(resizable)));
+            assert!(SetWindowDisplayAffinity(resizable, WDA_NONE).is_ok());
+
+            let target = rect(40.0, 40.0, 400.0, 300.0);
+            let snapped = snap_window(id(resizable), target);
+            assert!(snapped.is_some());
+            let (pre, applied) = snapped.unwrap();
+            assert!(applied.w >= 1.0 && applied.h >= 1.0);
+            assert!(restore_window_rect(id(resizable), pre));
+
+            DestroyWindow(resizable).unwrap();
+            assert!(!eligible_to_snap(id(resizable)));
+            assert!(snap_window(id(resizable), target).is_none());
+            assert!(!restore_window_rect(id(resizable), target));
+        }
+    }
+
+    #[test]
+    fn topmost_toggle_and_rejections_work_safely() {
+        assert!(!is_topmost(0));
+        assert!(!set_topmost(0, true));
+        let shell = unsafe { id(GetShellWindow()) };
+        if shell != 0 {
+            assert!(!set_topmost(shell, true));
+        }
+        unsafe {
+            let w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!("topmost"), WS_POPUP | WS_VISIBLE, 0, 0, 100, 100, None, None, None, None).unwrap();
+            assert!(!is_topmost(id(w)));
+            assert!(set_topmost(id(w), true));
+            assert!(is_topmost(id(w)));
+            assert!(set_topmost(id(w), false));
+            assert!(!is_topmost(id(w)));
+            DestroyWindow(w).unwrap();
+            assert!(!is_topmost(id(w)));
+            assert!(!set_topmost(id(w), true));
+        }
+    }
+
+    #[test]
+    fn virtual_desktop_rejects_invalid_and_handles_live_windows_safely() {
+        assert!(virtual_desktop(0).is_none());
+        assert!(virtual_desktop_batch(&[]).is_empty());
+        unsafe {
+            let w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!("vd test"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 10, 10, 120, 90, None, None, None, None).unwrap();
+            let h = id(w);
+            if let Some(info) = virtual_desktop(h) {
+                assert_ne!(info.desktop_id, [0u8; 16]);
+            }
+            let batch = virtual_desktop_batch(&[0, h]);
+            assert!(!batch.contains_key(&0));
+            if let Some(info) = virtual_desktop(h) {
+                assert_eq!(batch.get(&h), Some(&info.on_current));
+            }
+            DestroyWindow(w).unwrap();
+            assert!(virtual_desktop(h).is_none());
+            assert!(!virtual_desktop_batch(&[h]).contains_key(&h));
+        }
+    }
+
+    #[test]
+    fn move_to_rejects_invalid_and_shell_windows() {
+        let landing = Landing {
+            monitor: 0,
+            seen: rect(40.0, 40.0, 300.0, 200.0),
+            place: rect(40.0, 40.0, 300.0, 200.0),
+            maximized: false,
+        };
+        assert!(!move_to(0, &landing));
+        let shell = unsafe { id(GetShellWindow()) };
+        if shell != 0 {
+            assert!(!move_to(shell, &landing), "shell window must be denied by ProcessActionPolicy");
+        }
+        unsafe {
+            let w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!("move test"), WS_POPUP | WS_VISIBLE, 10, 10, 100, 100, None, None, None, None).unwrap();
+            assert!(move_to(id(w), &landing));
+            DestroyWindow(w).unwrap();
+            assert!(!move_to(id(w), &landing));
+        }
+    }
+
+    #[test]
+    fn cross_thread_snap_window_settles_synchronously_for_undo_stack() {
+        use goat_core::layout::SnapUndoStack;
+        use std::sync::mpsc;
+
+        let (tx, rx) = mpsc::channel::<isize>();
+        let worker = std::thread::spawn(move || unsafe {
+            let w = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("cross-thread snap"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                40,
+                40,
+                320,
+                220,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create cross-thread test window");
+            let _ = tx.send(id(w));
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if msg.message == WM_APP {
+                    let _ = DestroyWindow(w);
+                    break;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
+
+        let h = rx.recv().expect("receive cross-thread HWND");
+        let pid = unsafe { GetCurrentProcessId() };
+        let create_time = crate::util::process_identity(pid).expect("current process identity").create_time;
+        let target = rect(80.0, 80.0, 420.0, 320.0);
+
+        let (pre, applied) = snap_window(h, target).expect("snap_window on cross-thread window");
+        let settled = window_seen_rect(h).expect("settled seen rect");
+        assert!((applied.x - settled.x).abs() < 0.5 && (applied.y - settled.y).abs() < 0.5 && (applied.w - settled.w).abs() < 0.5 && (applied.h - settled.h).abs() < 0.5);
+
+        let mut undo = SnapUndoStack::default();
+        undo.push(h, pid, create_time, pre, applied);
+        assert_eq!(undo.pop_undo_if_unmodified_for(h, pid, create_time, settled), Some(pre));
+        assert!(restore_window_rect(h, pre));
+
+        unsafe {
+            let _ = PostMessageW(Some(hwnd(h)), WM_APP, WPARAM(0), LPARAM(0));
+        }
+        worker.join().expect("join cross-thread window worker");
+        assert!(!is_window_alive(h));
+    }
+
+    #[test]
+    fn show_desktop_restore_rejects_mismatched_identity_and_corner_suppression_is_safe() {
+        assert_eq!(restore_show_desktop_targets(&[ShowDesktopEntry { hwnd: 0, pid: 1, create_time: 1 }]), 0);
+        unsafe {
+            let w = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("sd test"), WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, None, None).unwrap();
+            let _ = ShowWindow(w, SW_MINIMIZE);
+            let bad = ShowDesktopEntry { hwnd: id(w), pid: GetCurrentProcessId(), create_time: 1 };
+            assert_eq!(restore_show_desktop_targets(&[bad]), 0, "mismatched create_time must not restore");
+            DestroyWindow(w).unwrap();
+        }
+        let supp = corner_suppression(0);
+        assert!(!supp.fullscreen);
     }
 }

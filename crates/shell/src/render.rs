@@ -146,7 +146,14 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.update = new_version(true);
             What::Home
         }
-        "switcher" => What::Switcher,
+        "switcher" => {
+            st.switcher_mode = SwitcherMode::AltTab;
+            What::Switcher
+        }
+        "mission-control" => {
+            st.switcher_mode = SwitcherMode::MissionControl;
+            What::Switcher
+        }
         "windows" => What::Windows("Notes".into()),
         "media-preview" | "media-paused" => {
             let id = "MSEdge";
@@ -208,6 +215,8 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "menu-start" => What::Menu(Menu::StartApp("Notes".into())),
         "menu-language" => What::Menu(Menu::Language),
         "menu-uninstall" => What::Menu(Menu::Uninstall("Notes".into())),
+        "menu-window" => What::Menu(Menu::Window(61)),
+        "menu-snap" => What::Menu(Menu::Snap(61)),
         "tip" => What::Tip("Visual Studio Code".into()),
         "welcome0" => What::Welcome(0),
         "welcome1" => What::Welcome(1),
@@ -555,6 +564,10 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         }
     }
     st.active = 21;
+    st.monitors = vec![
+        os::util::Monitor { id: 1, name: "DISPLAY1".into(), x: 0, y: 0, w: 1920, h: 1080, scale: 1.0, primary: true },
+        os::util::Monitor { id: 2, name: "DISPLAY2".into(), x: 1920, y: 0, w: 1920, h: 1080, scale: 1.0, primary: false },
+    ];
     st.attention.insert(61);
     st.switch = st.wins.iter().map(|w| w.hwnd).collect();
     st.selected = 1;

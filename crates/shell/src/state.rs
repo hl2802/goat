@@ -10,7 +10,7 @@ use goat_core::ics::Event;
 use goat_core::looks::DesignTokens;
 use goat_core::release::{Release, Version};
 use goat_core::stash::{Sort, Stash};
-use goat_core::store::{OwnEvent, ScreenTime, Todo};
+use goat_core::store::{OwnEvent, ScreenTime, Todo, WorkspaceProfileStore};
 use goat_core::support::{CapabilityMatrix, CapabilityProbe, CapabilityStatus, ControlKind};
 use goat_core::tasks::Task;
 use goat_core::usage::Plan;
@@ -59,6 +59,13 @@ pub enum Quick {
     Power,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SwitcherMode {
+    #[default]
+    AltTab,
+    MissionControl,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Menu {
     App(String),
@@ -73,6 +80,8 @@ pub enum Menu {
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(Option<u32>, String),
+    Window(isize),
+    Snap(isize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +185,16 @@ pub enum Act {
     Window(isize),
     ShowDesktop,
     CloseWindow(isize),
+    MissionControl,
+    WindowPalette(isize),
+    SnapWindow(isize, goat_core::layout::SnapPreset),
+    UndoSnap(isize),
+    MoveToMonitor(isize, isize),
+    ToggleTopmost(isize),
+    MinimizeWindow(isize),
+    MaximizeWindow(isize),
+    ApplyProfile(String),
+    SaveProfile(String),
     Media(os::media::Cmd),
     Timer(i64),
     Focus,
@@ -456,6 +475,16 @@ pub struct State {
     pub screen_day: i64,
     pub wifi_ask: Option<String>,
     pub switch: Vec<isize>,
+    pub switcher_mode: SwitcherMode,
+    pub mru: Vec<isize>,
+    pub monitors: Vec<os::util::Monitor>,
+    pub snap_undo: goat_core::layout::SnapUndoStack,
+    pub corner_tracker: goat_core::layout::CornerTracker,
+    pub show_desktop_journal: goat_core::layout::ShowDesktopJournal,
+    pub profiles: WorkspaceProfileStore,
+    pub search_generation: u64,
+    pub window_virtual_desktops: HashMap<isize, bool>,
+    pub protected_windows: HashSet<isize>,
     pub monitor: isize,
     /// The main one of the screens with a bar.
     pub main: isize,
@@ -555,6 +584,16 @@ impl State {
             screen_day: 0,
             wifi_ask: None,
             switch: vec![],
+            switcher_mode: SwitcherMode::AltTab,
+            mru: vec![],
+            monitors: vec![],
+            snap_undo: Default::default(),
+            corner_tracker: Default::default(),
+            show_desktop_journal: Default::default(),
+            profiles: WorkspaceProfileStore::with_builtins(),
+            search_generation: 0,
+            window_virtual_desktops: HashMap::new(),
+            protected_windows: HashSet::new(),
             monitor: 0,
             main: 0,
             claude_ready: false,

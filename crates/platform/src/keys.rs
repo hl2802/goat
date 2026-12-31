@@ -30,6 +30,8 @@ pub enum Key {
     SwitchDone,
     /// A key pressed while the switcher is open.
     SwitchKey(u16),
+    /// Ctrl+Alt+Tab: Mission Control overview.
+    MissionControl,
     VolumeUp,
     VolumeDown,
     Mute,
@@ -251,6 +253,11 @@ impl Machine {
             if let Some(k) = k {
                 return Verdict { swallow: true, mask: false, key: (down && !(was && k == Key::Mute)).then_some(k) };
             }
+        }
+        let ctrl = self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize];
+        if v == VK_TAB && ctrl && self.alt && !self.win && !self.shift && (on.win || on.alt_tab) {
+            self.alt_kept = true;
+            return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::MissionControl) };
         }
         if v == VK_TAB && self.alt && !self.win && on.alt_tab {
             self.alt_kept = true;
@@ -736,5 +743,27 @@ mod tests {
         let off = On { win: false, alt_tab: false, volume: false, clips: false, notes: false, ..ALL };
         let v = run(&mut Machine::default(), &off, &[(LWIN, true), (0x31, true), (0x56, true), (LWIN, false), (ALT, true), (TAB, true), (ALT, false), (VK_VOLUME_UP.0, true)]);
         assert!(v.iter().all(|v| *v == Verdict::default()));
+    }
+    #[test]
+    fn ctrl_alt_tab_opens_mission_control_without_hijacking_win_tab() {
+        const CTRL: u16 = VK_LCONTROL.0;
+        let win_only_cfg = On { alt_tab: false, ..ALL };
+        let v = run(&mut Machine::default(), &win_only_cfg, &[(CTRL, true), (ALT, true), (TAB, true), (TAB, false), (ALT, false), (CTRL, false)]);
+        assert_eq!(v[2], Verdict { swallow: true, mask: false, key: Some(Key::MissionControl) });
+        assert_eq!(v[3], Verdict { swallow: true, mask: false, key: None });
+        assert_eq!(v[4], Verdict { swallow: false, mask: true, key: None });
+
+        // Win+Tab stays with Windows.
+        let win_tab = run(&mut Machine::default(), &ALL, &[(LWIN, true), (TAB, true), (TAB, false), (LWIN, false)]);
+        assert!(win_tab.iter().all(|v| *v == Verdict::default()));
+
+        // Disabled when both win and alt_tab are off (including game mode).
+        for off in [
+            On { win: false, alt_tab: false, ..ALL },
+            On { win_only: true, win: false, alt_tab: false, ..ALL },
+        ] {
+            let v = run(&mut Machine::default(), &off, &[(CTRL, true), (ALT, true), (TAB, true), (TAB, false), (ALT, false), (CTRL, false)]);
+            assert!(v.iter().all(|v| *v == Verdict::default()));
+        }
     }
 }

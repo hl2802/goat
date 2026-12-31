@@ -12,6 +12,7 @@ const ROW: f32 = 50.0;
 /// The card next to the results: its picture, names and button, and a line for everything else that can be done.
 const CARD: f32 = 198.0;
 const LINE: f32 = 34.0;
+const WORKSPACES_H: f32 = 66.0;
 
 /// What is pinned in Start: the user's choice, or else the taskbar's pins.
 pub fn pinned(st: &State) -> Vec<String> {
@@ -31,6 +32,9 @@ fn listed(st: &State) -> &[goat_platform::apps::App] {
 fn searching(st: &State) -> bool {
     !st.draft(Field::Search).trim().is_empty()
 }
+fn workspaces_height(st: &State) -> f32 {
+    if st.profiles.profiles.is_empty() { 0.0 } else { WORKSPACES_H }
+}
 
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     if searching(st) {
@@ -43,7 +47,7 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     let recent = if st.cfg.search.recent { st.recent.len().min(6).div_ceil(2) as f32 } else { 0.0 };
     // Pins, recent files and the beginning of all apps, so that it is clear there is more below.
     let apps = if listed(st).is_empty() { 0.0 } else { 34.0 + 2.4 * TILE };
-    let list = 30.0 + pins * TILE + if recent > 0.0 { 34.0 + recent * 48.0 } else { 0.0 } + apps;
+    let list = workspaces_height(st) + 30.0 + pins * TILE + if recent > 0.0 { 34.0 + recent * 48.0 } else { 0.0 } + apps;
     (640.0, (PAD + 48.0 + 12.0 + list + 10.0 + 40.0 + PAD).min(ctx.h - 24.0))
 }
 
@@ -58,7 +62,8 @@ pub fn draw(ui: &mut Ui) {
     }
     let mut foot = a.cut_bottom(40.0);
     a.cut_bottom(10.0);
-    let list = 30.0
+    let list = workspaces_height(st)
+        + 30.0
         + pinned(st).len().div_ceil(COLS).max(1) as f32 * TILE
         + if recent(st) > 0 { 34.0 + recent(st).div_ceil(2) as f32 * 48.0 } else { 0.0 }
         + if listed(st).is_empty() { 0.0 } else { 34.0 + listed(st).len().div_ceil(COLS) as f32 * TILE };
@@ -102,6 +107,23 @@ fn tile(ui: &mut Ui, r: Rect, id: &str) {
 pub fn body(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area();
+    if !st.profiles.profiles.is_empty() {
+        ui.text(tr("Workspaces"), a.cut_top(26.0).inset(6.0, 0.0), 13.0, 600, c.dim);
+        let row = a.cut_top(34.0).inset(6.0, 1.0);
+        let count = st.profiles.profiles.len().min(5);
+        for (p, chip) in st.profiles.profiles.iter().take(count).zip(row.columns(count, 6.0)) {
+            let active = st.profiles.active.as_deref() == Some(p.id.as_str());
+            ui.p.fill(chip, 10.0, if active { c.accent.alpha(0.22) } else { c.well });
+            if active {
+                ui.p.stroke(chip, 10.0, 1.0, c.accent);
+            }
+            ui.center(&p.name, chip.inset(6.0, 0.0), 12.0, if active { 600 } else { 400 }, if active { c.text } else { c.dim });
+            let s = ui.spot(chip, &p.name, 10.0, Act::ApplyProfile(p.id.clone()));
+            s.role = Role::Radio(active);
+            s.alt = Act::SaveProfile(p.id.clone());
+        }
+        a.cut_top(6.0);
+    }
     ui.text(tr("Pinned"), a.cut_top(30.0).inset(6.0, 0.0), 13.0, 600, c.dim);
     let pins = pinned(st);
     if pins.is_empty() {
@@ -165,6 +187,7 @@ fn results(ui: &mut Ui, mut a: Rect) {
         s.role = Role::Radio(i == st.selected);
         s.alt = match (&h.act, &h.icon) {
             (Act::Launch(id), _) => Act::Open(What::Menu(Menu::StartApp(id.clone()))),
+            (Act::Window(hwnd), _) => Act::Open(What::Menu(Menu::Window(*hwnd))),
             (_, IconRef::File(p)) => Act::Open(What::Menu(Menu::File(p.clone()))),
             _ => Act::None,
         };

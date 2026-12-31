@@ -145,6 +145,7 @@ pub struct Overlay {
     wall: Option<Layer>,
     lens: Lens,
     thumbs: Thumbs,
+    thumb_cap: usize,
     thumbs_at: Option<Instant>,
     thumbs_for: Vec<(isize, Rect)>,
     strip: Option<Strip>,
@@ -214,6 +215,7 @@ impl Overlay {
             wall: None,
             lens: Lens::new(gfx)?,
             thumbs: Thumbs::new(show),
+            thumb_cap: st.adaptive_budget().thumbnail_cache_cap,
             thumbs_at: None,
             thumbs_for: vec![],
             strip: None,
@@ -317,6 +319,7 @@ impl Overlay {
 
     /// Bring everything on this screen in line with the state.
     pub fn refresh(&mut self, st: &State, motion: Motion, shown: &Shown, dirty: u32) -> Result<()> {
+        self.thumb_cap = st.adaptive_budget().thumbnail_cache_cap;
         let sh = self.gfx.shared.clone();
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
         let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
@@ -498,7 +501,7 @@ impl Overlay {
             self.thumbs_at = None;
             self.thumbs_for.clear();
             let list = self.wanted_pictures();
-            self.thumbs.show(&list, 9.0 * self.scale);
+            self.thumbs.show_bounded(&list, 9.0 * self.scale, self.thumb_cap);
         }
 
         let k = self.scale;
@@ -561,7 +564,7 @@ impl Overlay {
         let now = Instant::now();
         let there = self.pop.as_ref().map_or(Duration::ZERO, |s| s.glass.left(now));
         let delay = if self.sheet.is_some() { motion.content_out() / 2 } else { motion.popover().max(there) };
-        match plan_thumbs(&list, self.thumbs.shows(&list), self.thumbs_at, &self.thumbs_for, now, delay) {
+        match plan_thumbs(&list, self.thumbs.shows_bounded(&list, self.thumb_cap), self.thumbs_at, &self.thumbs_for, now, delay) {
             ThumbPlan::Clear => {
                 self.thumbs.clear();
                 self.thumbs_at = None;
@@ -596,6 +599,10 @@ impl Overlay {
             let strip = (2.0 * k).round().max(2.0) as i32;
             let y = if st.cfg.bar.edge == Edge::Bottom { self.m.h - strip } else { 0 };
             v.push((0, y, self.m.w, y + strip, 0));
+        }
+        if !self.kept_off {
+            let policy = st.cfg.corners.to_policy();
+            v.extend(corner_mask_rects(&policy, self.m.w, self.m.h, k));
         }
         let resting: Vec<Rect> = self.bar.iter().filter(|b| self.side.shows(b.0) && matches!(b.1.what, What::Island(_))).map(|b| self.to_the_edge(st, b.0, b.1.rect)).collect();
         for r in resting {
@@ -902,7 +909,7 @@ impl Overlay {
             self.thumbs_at = None;
             self.thumbs_for.clear();
             let list = self.wanted_pictures();
-            self.thumbs.show(&list, 9.0 * self.scale);
+            self.thumbs.show_bounded(&list, 9.0 * self.scale, self.thumb_cap);
         }
         soon(self.thumbs_at);
         let panels = &self.panels;
@@ -964,6 +971,36 @@ fn plan_thumbs(list: &[(isize, Rect)], shown: bool, pending_at: Option<Instant>,
     ThumbPlan::Wait(now + delay)
 }
 
+pub(crate) fn corner_mask_rects(
+    policy: &goat_core::layout::CornerPolicy,
+    mon_w: i32,
+    mon_h: i32,
+    scale: f32,
+) -> Vec<(i32, i32, i32, i32, i32)> {
+    use goat_core::layout::{Corner, CornerAction};
+    if mon_w <= 0 || mon_h <= 0 {
+        return Vec::new();
+    }
+    let scale = if scale.is_finite() { scale.max(0.0) } else { 1.0 };
+    let hit = ((policy.hit_size_dip as f32 * scale).round().max(4.0) as i32).min(mon_w).min(mon_h);
+    let mut out = Vec::new();
+    for corner in [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight] {
+        let binding = policy.binding(corner);
+        let active = binding.click != CornerAction::Off || (policy.hover_enabled && binding.hover != CornerAction::Off);
+        if !active {
+            continue;
+        }
+        let r = match corner {
+            Corner::TopLeft => (0, 0, hit, hit, 0),
+            Corner::TopRight => (mon_w - hit, 0, mon_w, hit, 0),
+            Corner::BottomLeft => (0, mon_h - hit, hit, mon_h, 0),
+            Corner::BottomRight => (mon_w - hit, mon_h - hit, mon_w, mon_h, 0),
+        };
+        out.push(r);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1008,5 +1045,28 @@ mod tests {
         assert_eq!(Side::of(Scene { news: true, middle: true, ..away }), Side::Pill);
         assert_eq!(Side::of(Scene { middle: true, ..away }), Side::Panel);
         assert!(Side::Pill.shows(Island::Pill) && !Side::Pill.shows(Island::Apps));
+    }
+
+    #[test]
+    fn corner_mask_rects_emits_exact_hit_boxes_only_for_active_corners() {
+        use goat_core::layout::{CornerAction, CornerBinding, CornerPolicy};
+
+        // Default policy only activates BottomRight click (8 dip * 1.5 scale = 12 px).
+        let mut policy = CornerPolicy::default();
+        assert_eq!(corner_mask_rects(&policy, 1920, 1080, 1.5), vec![(1908, 1068, 1920, 1080, 0)]);
+
+        // A hover-only binding on TopLeft is ignored while hover_enabled == false.
+        policy.top_left = CornerBinding { click: CornerAction::Off, hover: CornerAction::Launcher };
+        assert_eq!(corner_mask_rects(&policy, 1920, 1080, 1.0), vec![(1912, 1072, 1920, 1080, 0)]);
+
+        // Enabling hover activates TopLeft hit box; disabling BottomRight removes it.
+        policy.hover_enabled = true;
+        policy.bottom_right.click = CornerAction::Off;
+        policy.bottom_left.click = CornerAction::Controls;
+        policy.hit_size_dip = 2; // 2 * 1.0 = 2, clamped to min 4 px
+        assert_eq!(
+            corner_mask_rects(&policy, 1920, 1080, 1.0),
+            vec![(0, 0, 4, 4, 0), (0, 1076, 4, 1080, 0)]
+        );
     }
 }

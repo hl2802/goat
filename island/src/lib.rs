@@ -86,6 +86,7 @@ pub const WM_APP_CLIP_SYNC: u32 = WM_APP + 19;
 pub const WM_APP_SHELL_GPU_LOST: u32 = WM_APP + 20;
 pub(crate) const WM_APP_GPU_GENERATION: u32 = WM_APP + 21;
 pub(crate) const WM_APP_PURGE_LEGACY_CLIP: u32 = WM_APP + 22;
+pub(crate) const WM_APP_SESSION_LOCK: u32 = WM_APP + 23;
 
 pub(crate) type PendingDeviceSlot = Arc<Mutex<Option<(shell_windows::Win32::Graphics::Direct3D11::ID3D11Device, u64)>>>;
 pub(crate) type PurgeResultSlot = Arc<Mutex<Option<std::result::Result<LegacyPrivateReport, String>>>>;
@@ -121,6 +122,7 @@ pub struct Island {
     pending_device: PendingDeviceSlot,
     purge_result: PurgeResultSlot,
     has_metrics: bool,
+    pending_lock: std::rc::Rc<std::cell::Cell<Option<bool>>>,
 }
 
 impl Island {
@@ -190,12 +192,19 @@ impl Island {
                 return Err(e.to_string());
             }
         };
+        let pending_lock = app.pending_lock.clone();
         window::overlay::attach(hwnd, Box::new(app));
-        Ok(Self { hwnd, pending_device, purge_result, has_metrics })
+        Ok(Self { hwnd, pending_device, purge_result, has_metrics, pending_lock })
     }
 
     pub fn hwnd(&self) -> isize {
         self.hwnd.0 as isize
+    }
+
+    pub fn set_session_locked(&self, locked: bool) {
+        // The window message is only a wake-up. Its sender cannot supply an unlock state.
+        self.pending_lock.set(Some(locked));
+        unsafe { SendMessageW(self.hwnd, WM_APP_SESSION_LOCK, Some(WPARAM(0)), Some(LPARAM(0))) };
     }
 
     pub fn settings(&self) {

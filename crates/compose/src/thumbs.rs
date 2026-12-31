@@ -6,7 +6,10 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, IsWindow, WDA_NONE};
 use windows_numerics::Matrix3x2;
+
+pub const DEFAULT_MAX_THUMBS: usize = 32;
 
 type Shared = unsafe extern "system" fn(HWND, HWND, u32, *const DWM_THUMBNAIL_PROPERTIES, *mut c_void, *mut *mut c_void, *mut isize) -> HRESULT;
 
@@ -91,6 +94,30 @@ fn settled(tree_valid: bool, wanted: &[(isize, Rect)], list: &[(isize, Rect)]) -
     tree_valid && wanted == list
 }
 
+fn cap_list(list: &[(isize, Rect)], max_thumbs: usize) -> &[(isize, Rect)] {
+    &list[..list.len().min(max_thumbs)]
+}
+
+fn is_capturable(source: HWND) -> bool {
+    if source.0.is_null() {
+        return false;
+    }
+    unsafe {
+        if !IsWindow(Some(source)).as_bool() {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(source, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, size_of::<u32>() as u32).is_ok() && cloaked != 0 {
+            return false;
+        }
+        let mut affinity = 0u32;
+        if GetWindowDisplayAffinity(source, &mut affinity).is_ok() && affinity != WDA_NONE.0 {
+            return false;
+        }
+    }
+    true
+}
+
 impl Thumbs {
     pub fn new(win: isize) -> Thumbs {
         Thumbs { win: HWND(win as _), tree: None, shown: vec![], wanted: vec![] }
@@ -108,24 +135,33 @@ impl Thumbs {
         }
         self.tree.as_ref()
     }
-    /// Whether this exact list has already been applied on a healthy device.
+    /// Whether this exact list (up to `DEFAULT_MAX_THUMBS`) has already been applied on a healthy device.
     pub fn shows(&self, list: &[(isize, Rect)]) -> bool {
-        settled(self.healthy(), &self.wanted, list)
+        self.shows_bounded(list, DEFAULT_MAX_THUMBS)
+    }
+    /// Whether this exact bounded slice has already been applied on a healthy device.
+    pub fn shows_bounded(&self, list: &[(isize, Rect)], max_thumbs: usize) -> bool {
+        settled(self.healthy(), &self.wanted, cap_list(list, max_thumbs))
     }
     /// Drop the composition device so the next preview builds a fresh one after a display or DWM reset.
     pub fn recover(&mut self) {
         self.clear();
         self.tree = None;
     }
-    /// Show exactly these windows at these places, in pixels of our window. Each is fitted inside its place.
+    /// Show up to `DEFAULT_MAX_THUMBS` windows at these places, in pixels of our window. Each is fitted inside its place.
     pub fn show(&mut self, list: &[(isize, Rect)], radius: f32) {
+        self.show_bounded(list, radius, DEFAULT_MAX_THUMBS);
+    }
+    /// Show at most `max_thumbs` windows at these places, skipping protected/cloaked windows and never writing to disk.
+    pub fn show_bounded(&mut self, list: &[(isize, Rect)], radius: f32, max_thumbs: usize) {
+        let bounded = cap_list(list, max_thumbs);
         if !self.healthy() {
             self.recover();
         }
-        if self.wanted == list {
+        if self.wanted == bounded {
             return;
         }
-        self.apply(list, radius, true);
+        self.apply(bounded, radius, true);
         let mut rebuilt = false;
         loop {
             let ok = self.tree.as_ref().is_none_or(|t| unsafe { t.dev.Commit() }.is_ok());
@@ -134,17 +170,17 @@ impl Thumbs {
                 Recovery::Rebuild => {
                     rebuilt = true;
                     self.recover();
-                    self.apply(list, radius, true);
+                    self.apply(bounded, radius, true);
                 }
                 Recovery::Plain => {
                     self.recover();
-                    self.apply(list, radius, false);
+                    self.apply(bounded, radius, false);
                     break;
                 }
             }
         }
         self.wanted.clear();
-        self.wanted.extend_from_slice(list);
+        self.wanted.extend_from_slice(bounded);
     }
     fn apply(&mut self, list: &[(isize, Rect)], radius: f32, rounded: bool) {
         let mut old = std::mem::take(&mut self.shown);
@@ -187,6 +223,7 @@ impl Thumbs {
         unsafe {
             let _ = DwmUnregisterThumbnail(p.id);
             if let (Some(v), Some(t)) = (p.page, &self.tree) {
+                let _ = v.RemoveAllVisuals();
                 let _ = t.host.RemoveVisual(&v);
             }
         }
@@ -194,6 +231,9 @@ impl Thumbs {
     fn add(&mut self, src: isize, at: Rect, radius: f32, rounded: bool) -> Option<Pic> {
         let win = self.win;
         let source = HWND(src as _);
+        if !is_capturable(source) {
+            return None;
+        }
         unsafe {
             let plain = DwmRegisterThumbnail(win, source).ok()?;
             let size = DwmQueryThumbnailSourceSize(plain).unwrap_or_default();
@@ -309,5 +349,42 @@ mod tests {
         assert!(!settled(false, &a, &a), "a lost device must rebuild even for the same list");
         assert!(!settled(true, &a, &b));
         assert!(!settled(true, &[], &a));
+    }
+
+    #[test]
+    fn show_bounded_caps_list_and_tracks_settled_state() {
+        let items: Vec<(isize, Rect)> = (1..=40).map(|i| (i, rect(0.0, 0.0, 120.0, 80.0))).collect();
+        assert_eq!(cap_list(&items, DEFAULT_MAX_THUMBS).len(), DEFAULT_MAX_THUMBS);
+        assert_eq!(cap_list(&items, 0).len(), 0);
+
+        let mut thumbs = Thumbs::new(0);
+        thumbs.show_bounded(&items, 8.0, 5);
+        assert_eq!(thumbs.wanted.len(), 5);
+        assert!(thumbs.shows_bounded(&items, 5));
+        assert!(!thumbs.shows(&items), "default cap is 32, not 5");
+        assert!(thumbs.shown.is_empty());
+
+        thumbs.show_bounded(&items, 8.0, 0);
+        assert!(thumbs.wanted.is_empty());
+        assert!(thumbs.shows_bounded(&items, 0));
+
+        thumbs.clear();
+        assert!(thumbs.wanted.is_empty());
+    }
+
+    #[test]
+    fn capturable_check_skips_invalid_and_protected_windows() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WS_POPUP};
+        assert!(!is_capturable(HWND::default()));
+        unsafe {
+            let w = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("thumb prot"), WS_POPUP, 0, 0, 80, 60, None, None, None, None).unwrap();
+            assert!(is_capturable(w));
+            assert!(SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE).is_ok());
+            assert!(!is_capturable(w));
+            assert!(SetWindowDisplayAffinity(w, WDA_NONE).is_ok());
+            assert!(is_capturable(w));
+            DestroyWindow(w).unwrap();
+            assert!(!is_capturable(w));
+        }
     }
 }

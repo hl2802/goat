@@ -114,6 +114,9 @@ impl App {
             Grab::None => {
                 self.point(n, Some((x, y)));
                 self.point_clip();
+                if self.shown.panel.is_none() && self.shown.menu.is_none() {
+                    self.evaluate_smart_corner(n, sx, sy, false);
+                }
             }
             Grab::Press { slot, place, x: px, y: py, take: Some(id), button: Button::Left, .. } => {
                 if (x - px).hypot(y - py) > TAKE_DRAG {
@@ -430,6 +433,8 @@ impl App {
         let monitor = self.screens[n].m.id;
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
+        let mut acted_spot: Option<Act> = None;
+        let mut from_grab_none = false;
         match grab {
             Grab::Press { win, slot, place, label, button: b, .. } if win == h && b == button => {
                 self.squeeze(n, slot, false);
@@ -440,6 +445,7 @@ impl App {
                 if hit != Some((slot, Some(place))) || spot.label != label {
                     return;
                 }
+                acted_spot = Some(spot.act.clone());
                 let at = At { monitor, slot, from, x, y };
                 match button {
                     Button::Left => self.act(spot.act, at),
@@ -480,7 +486,13 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Grab::Window => self.drop_window(),
+            Grab::None => {
+                from_grab_none = true;
+            }
             _ => {}
+        }
+        if should_fire_corner_click(acted_spot.as_ref(), from_grab_none, button, self.shown.panel.is_some(), self.shown.menu.is_some()) {
+            self.evaluate_smart_corner(n, sx, sy, true);
         }
         // What was pressed may have taken the bar off this screen.
         if let Some(n) = self.screens.iter().position(|s| s.m.id == monitor) {
@@ -647,6 +659,7 @@ impl App {
         match self.panel()? {
             What::Start => Some(Field::Search),
             What::Clips => Some(Field::Clips),
+            What::Switcher => Some(Field::Filter),
             _ => None,
         }
     }
@@ -772,7 +785,11 @@ impl App {
     pub fn edited(&mut self, f: Field) {
         match f {
             Field::Search => {
-                (self.st.results, self.st.selected) = (crate::search::results(&self.st, self.st.draft(f)), 0);
+                self.st.search_generation = self.st.search_generation.wrapping_add(1);
+                let gen = self.st.search_generation;
+                if let Some((_, hits)) = crate::search::results_for_generation(&self.st, self.st.draft(f), gen) {
+                    (self.st.results, self.st.selected) = (hits, 0);
+                }
                 self.later(Tick::Files, 120);
                 self.dirty |= topic::SEARCH;
             }
@@ -826,8 +843,32 @@ impl App {
                 }
                 return;
             }
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if self.panel() == Some(&What::Switcher) && self.focus.is_none() => {
+                match k {
+                    VK_LEFT => self.choose(-1),
+                    VK_RIGHT => self.choose(1),
+                    VK_UP => self.go_switcher(-1.0),
+                    VK_DOWN => self.go_switcher(1.0),
+                    _ => {}
+                }
+                return;
+            }
+            VK_DELETE if self.panel() == Some(&What::Switcher) && self.focus.is_none() => {
+                if let Some(h) = self.st.switch.get(self.st.selected).copied().filter(|&h| wins::close(h)) {
+                    self.st.pending_close.insert(h, Instant::now());
+                    self.after(Tick::Windows, 150);
+                    self.dirty |= topic::APPS | topic::VIEW;
+                }
+                return;
+            }
             VK_RETURN if self.focus.is_none() => {
-                if searching {
+                if self.panel() == Some(&What::Switcher) {
+                    let to = self.st.switch.get(self.st.selected).copied();
+                    self.close(to.is_none());
+                    if let Some(h) = to {
+                        wins::activate(h);
+                    }
+                } else if searching {
                     let hit = self.st.results.get(self.st.selected).cloned();
                     if let Some(h) = hit {
                         let admin = h.more.iter().find(|m| ctrl && matches!(m.2, Act::Admin(_))).map(|m| m.2.clone());
@@ -1076,9 +1117,10 @@ impl App {
                 self.volume_shown();
             }
             Key::Switch(back) => {
-                if self.st.switch.is_empty() {
+                if self.st.switch.is_empty() || self.st.switcher_mode != SwitcherMode::AltTab {
                     self.windows();
-                    self.switch_all = self.st.wins.iter().map(|w| w.hwnd).collect();
+                    self.st.switcher_mode = SwitcherMode::AltTab;
+                    self.switch_all = self.mru_ordered_windows();
                     self.st.switch = self.switch_all.clone();
                     self.st.selected = 0;
                     self.st.drafts.remove(&Field::Filter);
@@ -1086,6 +1128,13 @@ impl App {
                     self.after(Tick::Switcher, 90);
                 }
                 self.choose(if back { -1 } else { 1 });
+            }
+            Key::MissionControl => {
+                if self.panel() == Some(&What::Switcher) && self.st.switcher_mode == SwitcherMode::MissionControl {
+                    self.close(true);
+                } else {
+                    self.open_mission_control(self.here());
+                }
             }
             Key::Native(k, shift) => self.native(VIRTUAL_KEY(k), shift),
             Key::SwitchKey(k) => self.switch_key(VIRTUAL_KEY(k)),
@@ -1124,10 +1173,36 @@ impl App {
     }
     fn choose(&mut self, by: isize) {
         let n = self.st.switch.len();
-        if n > 0 {
-            self.st.selected = (self.st.selected as isize + by).rem_euclid(n as isize) as usize;
-            self.dirty |= topic::VIEW;
+        if n == 0 {
+            return;
         }
+        self.st.selected = if self.st.switcher_mode == SwitcherMode::MissionControl {
+            let mut spots_hwnds: Vec<isize> = self
+                .front()
+                .and_then(|(idx, slot)| self.screens[idx].surface(slot))
+                .map(|s| {
+                    s.page
+                        .out
+                        .spots
+                        .iter()
+                        .filter_map(|spot| match spot.act {
+                            Act::Window(h) => Some(h),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if spots_hwnds.is_empty() {
+                spots_hwnds = crate::views::switcher::mission_control_groups(&self.st)
+                    .into_iter()
+                    .flat_map(|g| g.windows)
+                    .collect();
+            }
+            crate::views::switcher::resolve_switcher_step(&spots_hwnds, &self.st.switch, self.st.selected, by)
+        } else {
+            (self.st.selected as isize + by).rem_euclid(n as isize) as usize
+        };
+        self.dirty |= topic::VIEW;
     }
     pub fn open_switcher(&mut self) {
         if keys::SWITCHING.load(Relaxed) && !self.switch_all.is_empty() {
@@ -1156,12 +1231,11 @@ impl App {
             VK_UP | VK_DOWN => return self.go_switcher(if k == VK_UP { -1.0 } else { 1.0 }),
             VK_DELETE => {
                 if let Some(h) = self.st.switch.get(self.st.selected).copied() {
-                    wins::close(h);
-                    self.st.wins.retain(|x| x.hwnd != h);
-                    self.st.switch.retain(|x| *x != h);
-                    self.switch_all.retain(|x| *x != h);
-                    self.st.selected = self.st.selected.min(self.st.switch.len().saturating_sub(1));
-                    self.dirty |= topic::ALL;
+                    if wins::close(h) {
+                        self.st.pending_close.insert(h, Instant::now());
+                        self.after(Tick::Windows, 150);
+                        self.dirty |= topic::APPS | topic::VIEW;
+                    }
                 }
                 return;
             }
@@ -1187,14 +1261,113 @@ impl App {
     fn go_switcher(&mut self, dy: f32) {
         let Some((n, slot)) = self.front() else { return };
         let Some(s) = self.screens[n].surface(slot) else { return };
-        let Some(here) = s.page.out.spots.get(self.st.selected).map(|s| s.r) else { return };
-        let best = s.page.out.spots.iter().enumerate().filter(|(_, s)| (s.r.y - here.y) * dy > 1.0).min_by(|a, b| {
-            let d = |r: &Rect| (r.y - here.y).abs() * 10.0 + (r.cx() - here.cx()).abs();
-            d(&a.1.r).total_cmp(&d(&b.1.r))
-        });
-        if let Some((i, _)) = best {
+        let spots: Vec<(isize, Rect)> = s
+            .page
+            .out
+            .spots
+            .iter()
+            .filter_map(|spot| match spot.act {
+                Act::Window(h) => Some((h, spot.r)),
+                _ => None,
+            })
+            .collect();
+        if let Some(i) = crate::views::switcher::resolve_mission_control_vertical(&spots, &self.st.switch, self.st.selected, dy) {
             self.st.selected = i;
             self.dirty |= topic::VIEW;
+        }
+    }
+    fn evaluate_smart_corner(&mut self, n: usize, sx: i32, sy: i32, clicked: bool) {
+        if self.run.restricted() || self.run.hands_off {
+            self.st.corner_tracker.reset();
+            self.corner_dwell = None;
+            self.cancel(Tick::CornerDwell);
+            return;
+        }
+        let m = &self.screens[n].m;
+        let mon_id = m.id;
+        let mon_rect = rect(m.x as f32, m.y as f32, m.w as f32, m.h as f32);
+        let policy = self.st.cfg.corners.to_policy();
+        let suppression = if goat_core::layout::hit_corner(mon_rect, (sx as f32, sy as f32), policy.hit_size_dip as f32 * self.screens[n].scale).is_some() {
+            wins::corner_suppression(wins::foreground())
+        } else {
+            goat_core::layout::CornerSuppression::default()
+        };
+        let now_ms = self.corner_epoch.elapsed().as_millis() as u64;
+        let current_dwell = self.corner_dwell.map(|(pm, pc, _, _, _)| (pm, pc));
+        match evaluate_corner_step(
+            &policy,
+            &mut self.st.corner_tracker,
+            suppression,
+            mon_id,
+            mon_rect,
+            self.screens[n].scale,
+            (sx, sy),
+            clicked,
+            now_ms,
+            current_dwell,
+        ) {
+            CornerEvalOutcome::Fire { corner, action } => {
+                self.cancel(Tick::CornerDwell);
+                self.corner_dwell = (!clicked).then_some((mon_id, corner, sx, sy, false));
+                self.run_corner_action(action, mon_id);
+            }
+            CornerEvalOutcome::ArmDwell { corner, dwell_ms } => {
+                self.corner_dwell = Some((mon_id, corner, sx, sy, true));
+                self.later(Tick::CornerDwell, dwell_ms);
+            }
+            CornerEvalOutcome::KeepDwell { corner } => {
+                let armed = self.corner_dwell.is_some_and(|(_, _, _, _, a)| a);
+                self.corner_dwell = Some((mon_id, corner, sx, sy, armed));
+            }
+            CornerEvalOutcome::Clear => {
+                self.corner_dwell = None;
+                self.cancel(Tick::CornerDwell);
+            }
+        }
+    }
+    pub(crate) fn evaluate_smart_corner_dwell(&mut self) {
+        let Some((mon_id, _, sx, sy, armed)) = self.corner_dwell else {
+            return;
+        };
+        if !armed {
+            return;
+        }
+        if self.shown.panel.is_some() || self.shown.menu.is_some() || !matches!(self.grab, Grab::None) {
+            self.st.corner_tracker.reset();
+            self.corner_dwell = None;
+            return;
+        }
+        let (cur_x, cur_y) = if self.run.hands_off { (sx, sy) } else { self.pointer() };
+        let cur_n = if self.run.hands_off {
+            self.screens
+                .iter()
+                .position(|s| {
+                    let m = &s.m;
+                    cur_x >= m.x && cur_x < m.x + m.w && cur_y >= m.y && cur_y < m.y + m.h
+                })
+                .or_else(|| self.screens.iter().position(|s| s.m.id == mon_id))
+        } else {
+            let cur_mon = util::monitor_at(cur_x, cur_y);
+            self.screens.iter().position(|s| s.m.id == cur_mon)
+        };
+        if let Some(n) = cur_n {
+            self.evaluate_smart_corner(n, cur_x, cur_y, false);
+            if let Some((_, _, _, _, ref mut still_armed)) = self.corner_dwell {
+                *still_armed = false;
+            }
+        } else {
+            self.st.corner_tracker.reset();
+            self.corner_dwell = None;
+        }
+    }
+    fn run_corner_action(&mut self, action: goat_core::layout::CornerAction, monitor: isize) {
+        use goat_core::layout::CornerAction;
+        match action {
+            CornerAction::Off => {}
+            CornerAction::ShowDesktop => self.show_desktop(),
+            CornerAction::Launcher => self.open(What::Start, Some(monitor), None),
+            CornerAction::Controls => self.open(What::Quick(Quick::Main), Some(monitor), None),
+            CornerAction::MissionControl => self.open_mission_control(monitor),
         }
     }
     fn filter_switcher(&mut self) {
@@ -1293,6 +1466,48 @@ fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<P
     spots.find_map(|(p, a)| matches!(a, Act::Tray(_)).then_some(p))
 }
 
+fn should_fire_corner_click(acted_spot: Option<&Act>, from_grab_none: bool, button: Button, panel_open: bool, menu_open: bool) -> bool {
+    from_grab_none && button == Button::Left && !panel_open && !menu_open && !matches!(acted_spot, Some(Act::ShowDesktop))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CornerEvalOutcome {
+    Fire { corner: goat_core::layout::Corner, action: goat_core::layout::CornerAction },
+    ArmDwell { corner: goat_core::layout::Corner, dwell_ms: u64 },
+    KeepDwell { corner: goat_core::layout::Corner },
+    Clear,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_corner_step(
+    policy: &goat_core::layout::CornerPolicy,
+    tracker: &mut goat_core::layout::CornerTracker,
+    suppression: goat_core::layout::CornerSuppression,
+    mon_id: isize,
+    mon_rect: Rect,
+    scale: f32,
+    pos: (i32, i32),
+    clicked: bool,
+    now_ms: u64,
+    current_dwell: Option<(isize, goat_core::layout::Corner)>,
+) -> CornerEvalOutcome {
+    use goat_core::layout::CornerAction;
+    let hit_px = policy.hit_size_dip as f32 * scale;
+    let corner = goat_core::layout::hit_corner(mon_rect, (pos.0 as f32, pos.1 as f32), hit_px);
+    if let (Some(c), Some(action)) = (corner, tracker.evaluate(policy, suppression, mon_id, corner, clicked, now_ms)) {
+        return CornerEvalOutcome::Fire { corner: c, action };
+    }
+    if !clicked && !suppression.any() && policy.hover_enabled {
+        if let Some(c) = corner.filter(|c| policy.binding(*c).hover != CornerAction::Off) {
+            if current_dwell == Some((mon_id, c)) {
+                return CornerEvalOutcome::KeepDwell { corner: c };
+            }
+            return CornerEvalOutcome::ArmDwell { corner: c, dwell_ms: policy.dwell_ms };
+        }
+    }
+    CornerEvalOutcome::Clear
+}
+
 /// What a key for a panel does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answer {
@@ -1356,5 +1571,86 @@ mod tests {
         assert!(pointer_moved(&mut origin, (505, 300)));
         assert_eq!(origin, None);
         assert!(pointer_moved(&mut origin, (500, 300)));
+    }
+
+    #[test]
+    fn smart_corner_helper_triggers_only_when_unrestricted_and_unsuppressed() {
+        use goat_core::layout::{CornerAction, CornerPolicy, CornerSuppression, CornerTracker};
+        let policy = CornerPolicy::default();
+        let mon = rect(0.0, 0.0, 1920.0, 1080.0);
+        let mut tracker = CornerTracker::default();
+        let corner = goat_core::layout::hit_corner(mon, (1918.0, 1078.0), policy.hit_size_dip as f32);
+        assert_eq!(
+            tracker.evaluate(&policy, CornerSuppression::default(), 1, corner, true, 100),
+            Some(CornerAction::ShowDesktop)
+        );
+        assert_eq!(
+            tracker.evaluate(&policy, CornerSuppression { fullscreen: true, ..Default::default() }, 1, corner, true, 200),
+            None
+        );
+        assert_eq!(
+            tracker.evaluate(&policy, CornerSuppression { cursor_confined: true, ..Default::default() }, 1, corner, true, 300),
+            None
+        );
+    }
+
+    #[test]
+    fn corner_config_policy_wiring_arms_and_fires_stationary_hover_dwell() {
+        use goat_core::config::{CornerActionCfg, CornerBindingCfg, CornersCfg};
+        use goat_core::layout::{Corner, CornerAction, CornerSuppression, CornerTracker};
+
+        let cfg = CornersCfg {
+            top_left: CornerBindingCfg { click: CornerActionCfg::Off, hover: CornerActionCfg::Launcher },
+            hover_enabled: true,
+            dwell_ms: 250,
+            cooldown_ms: 800,
+            hit_size_dip: 10,
+            ..Default::default()
+        };
+        let policy = cfg.to_policy();
+        let mon = rect(0.0, 0.0, 1920.0, 1080.0);
+        let mut tracker = CornerTracker::default();
+        let none = CornerSuppression::default();
+
+        // Entering the configured TopLeft corner arms the dwell timer without requiring further moves.
+        let step1 = evaluate_corner_step(&policy, &mut tracker, none, 1, mon, 1.0, (2, 2), false, 1000, None);
+        assert_eq!(step1, CornerEvalOutcome::ArmDwell { corner: Corner::TopLeft, dwell_ms: 250 });
+
+        // Small jitter inside the same corner keeps the armed dwell timer intact.
+        let step2 = evaluate_corner_step(&policy, &mut tracker, none, 1, mon, 1.0, (3, 3), false, 1100, Some((1, Corner::TopLeft)));
+        assert_eq!(step2, CornerEvalOutcome::KeepDwell { corner: Corner::TopLeft });
+
+        // When Tick::CornerDwell fires at dwell_ms without moving again, the stationary hover action fires.
+        let step3 = evaluate_corner_step(&policy, &mut tracker, none, 1, mon, 1.0, (3, 3), false, 1250, Some((1, Corner::TopLeft)));
+        assert_eq!(step3, CornerEvalOutcome::Fire { corner: Corner::TopLeft, action: CornerAction::Launcher });
+
+        // Moving out of the corner or encountering suppression clears the dwell state.
+        let step4 = evaluate_corner_step(&policy, &mut tracker, none, 1, mon, 1.0, (500, 500), false, 1300, Some((1, Corner::TopLeft)));
+        assert_eq!(step4, CornerEvalOutcome::Clear);
+
+        let step5 = evaluate_corner_step(
+            &policy,
+            &mut tracker,
+            CornerSuppression { fullscreen: true, ..none },
+            1,
+            mon,
+            1.0,
+            (2, 2),
+            false,
+            1400,
+            None,
+        );
+        assert_eq!(step5, CornerEvalOutcome::Clear);
+    }
+
+    #[test]
+    fn release_skips_corner_click_when_show_desktop_spot_already_acted() {
+        assert!(!should_fire_corner_click(Some(&Act::ShowDesktop), true, Button::Left, false, false));
+        assert!(!should_fire_corner_click(Some(&Act::ShowDesktop), false, Button::Left, false, false));
+        assert!(!should_fire_corner_click(None, false, Button::Left, false, false));
+        assert!(should_fire_corner_click(None, true, Button::Left, false, false));
+        assert!(!should_fire_corner_click(None, true, Button::Right, false, false));
+        assert!(!should_fire_corner_click(None, true, Button::Left, true, false));
+        assert!(!should_fire_corner_click(None, true, Button::Left, false, true));
     }
 }

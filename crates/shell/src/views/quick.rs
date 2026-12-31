@@ -569,45 +569,42 @@ mod tests {
 
     #[test]
     fn capability_matrix_prevents_on_state_and_routes_ms_settings_fallbacks() {
-        use windows::Win32::System::WinRT::*;
-        let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
-        let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
+        crate::ui::with_test_gfx(|gfx| {
+            let look = goat_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+            let mut st = State::new(Default::default(), look);
+            // Simulate all hardware absent / fallback / unavailable.
+            st.net.wifi = None;
+            st.net.bluetooth = None;
+            st.sound.devices.clear();
+            st.mode = None;
+            st.plans.clear();
+            st.battery = None;
+            st.refresh_capabilities();
 
-        let look = goat_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
-        let mut st = State::new(Default::default(), look);
-        // Simulate all hardware absent / fallback / unavailable.
-        st.net.wifi = None;
-        st.net.bluetooth = None;
-        st.sound.devices.clear();
-        st.mode = None;
-        st.plans.clear();
-        st.battery = None;
-        st.refresh_capabilities();
+            let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+            let mut out = Out::default();
+            gfx.offscreen(400, 500, 1.0, |p| {
+                let mut ui = Ui::with_tokens(p, &st, ctx, st.design_tokens(1.0));
+                draw(&mut ui, Quick::Main);
+                out = ui.out;
+            })
+            .unwrap();
 
-        let gfx = goat_compose::Gfx::new().unwrap();
-        let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
-        let mut out = Out::default();
-        gfx.offscreen(400, 500, 1.0, |p| {
-            let mut ui = Ui::with_tokens(p, &st, ctx, st.design_tokens(1.0));
-            draw(&mut ui, Quick::Main);
-            out = ui.out;
-        })
-        .unwrap();
+            let bt_spot = out.spots.iter().find(|s| s.label.starts_with("Bluetooth")).expect("Bluetooth spot");
+            assert!(!bt_spot.enabled, "unavailable Bluetooth must be disabled");
+            assert_ne!(bt_spot.role, Role::Toggle(true), "unavailable Bluetooth must never report On");
+            assert!(matches!(bt_spot.act, Act::None));
 
-        let bt_spot = out.spots.iter().find(|s| s.label.starts_with("Bluetooth")).expect("Bluetooth spot");
-        assert!(!bt_spot.enabled, "unavailable Bluetooth must be disabled");
-        assert_ne!(bt_spot.role, Role::Toggle(true), "unavailable Bluetooth must never report On");
-        assert!(matches!(bt_spot.act, Act::None));
+            let power_spot = out.spots.iter().find(|s| s.label.starts_with("Power")).expect("Power spot");
+            assert!(matches!(&power_spot.act, Act::OpenSettingsUri(u) if u == "ms-settings:batterysaver"));
+            assert_ne!(power_spot.role, Role::Toggle(true));
 
-        let power_spot = out.spots.iter().find(|s| s.label.starts_with("Power")).expect("Power spot");
-        assert!(matches!(&power_spot.act, Act::OpenSettingsUri(u) if u == "ms-settings:batterysaver"));
-        assert_ne!(power_spot.role, Role::Toggle(true));
+            let night_spot = out.spots.iter().find(|s| s.label == "Night light").expect("Night light spot");
+            assert!(matches!(&night_spot.act, Act::OpenSettingsUri(u) if u == "ms-settings:nightlight"));
+            assert_ne!(night_spot.role, Role::Toggle(true));
 
-        let night_spot = out.spots.iter().find(|s| s.label == "Night light").expect("Night light spot");
-        assert!(matches!(&night_spot.act, Act::OpenSettingsUri(u) if u == "ms-settings:nightlight"));
-        assert_ne!(night_spot.role, Role::Toggle(true));
-
-        let cast_spot = out.spots.iter().find(|s| s.label == "Cast").expect("Cast spot");
-        assert!(matches!(&cast_spot.act, Act::OpenSettingsUri(u) if u == "ms-settings-connectabledevices:devicediscovery"));
+            let cast_spot = out.spots.iter().find(|s| s.label == "Cast").expect("Cast spot");
+            assert!(matches!(&cast_spot.act, Act::OpenSettingsUri(u) if u == "ms-settings-connectabledevices:devicediscovery"));
+        });
     }
 }
