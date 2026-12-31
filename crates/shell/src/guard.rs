@@ -8,7 +8,7 @@ use goat_platform::{
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::time::Duration;
-use windows::core::HSTRING;
+use windows::core::{HSTRING, Owned};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Threading::*;
 
@@ -114,7 +114,34 @@ pub fn watch_arg(arg: &str) {
     watch_identity(target);
 }
 
+// The watcher keeps this manual-reset event alive through process teardown.
+// Including the creation time prevents a reused PID from inheriting an old quit.
+fn quit_event_name(target: ProcessIdentity) -> HSTRING {
+    HSTRING::from(format!("Local\\GoatQuit-{}", format_guard_target(target)))
+}
+
+fn quit_event(target: ProcessIdentity) -> windows::core::Result<Owned<HANDLE>> {
+    unsafe { Ok(Owned::new(CreateEventW(None, true, false, &quit_event_name(target))?)) }
+}
+
+pub fn notify_quit() {
+    let Some(target) = util::process_identity(std::process::id()) else { return };
+    unsafe {
+        // Trial and safe-mode instances have no watcher.
+        if let Ok(handle) = OpenEventW(EVENT_MODIFY_STATE, false, &quit_event_name(target)) {
+            let event = Owned::new(handle);
+            let _ = SetEvent(*event);
+        }
+    }
+}
+
+fn unexpected_exit(code: u32, event: Option<&Owned<HANDLE>>) -> bool {
+    // If the watcher cannot verify intent, restore Explorer without relaunching.
+    is_abnormal_exit(code) && event.is_some_and(|e| unsafe { WaitForSingleObject(**e, 0) == WAIT_TIMEOUT })
+}
+
 pub fn watch_identity(target: ProcessIdentity) {
+    let quit = quit_event(target).ok();
     let Some(p) = util::open_verified(target, PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION) else {
         restore_once_and_settle();
         finish_restore_loop();
@@ -132,7 +159,7 @@ pub fn watch_identity(target: ProcessIdentity) {
 
     let data_dir = util::data_dir();
     let mut tracker = CrashTracker::load_from(&data_dir);
-    let allow_restart = if is_abnormal_exit(code) {
+    let allow_restart = if unexpected_exit(code, quit.as_ref()) {
         let tripped = tracker.record_crash(util::now());
         let _ = tracker.save_to(&data_dir);
         !tripped && should_restart(code, lived)
@@ -143,7 +170,7 @@ pub fn watch_identity(target: ProcessIdentity) {
         }
         false
     };
-    if allow_restart {
+    if allow_restart && !running() {
         if let Ok(exe) = std::env::current_exe() {
             let _ = Command::new(exe).spawn();
         }
@@ -195,6 +222,21 @@ fn should_restart(code: u32, lived_secs: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quit_survives_a_native_shutdown_fault_without_masking_another_instance() {
+        let target = util::process_identity(std::process::id()).unwrap();
+        let event = quit_event(target).unwrap();
+        let other = quit_event(ProcessIdentity { create_time: target.create_time + 1, ..target }).unwrap();
+        const INVALID_PARAMETER: u32 = 0xc000_000d;
+        assert!(unexpected_exit(INVALID_PARAMETER, Some(&event)));
+        assert!(should_restart(INVALID_PARAMETER, 61));
+        notify_quit();
+        assert!(!unexpected_exit(INVALID_PARAMETER, Some(&event)));
+        assert!(!unexpected_exit(PANIC, Some(&event)));
+        assert!(!unexpected_exit(INVALID_PARAMETER, None));
+        assert!(unexpected_exit(INVALID_PARAMETER, Some(&other)));
+    }
 
     #[test]
     fn guard_never_restarts_normal_exit_or_crash_loop() {

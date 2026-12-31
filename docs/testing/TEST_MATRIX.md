@@ -2,14 +2,17 @@
 
 **Verification Snapshot:**
 
+- Run `cargo test -p goat --locked --profile fast guard::tests` to check PID reuse, intentional shutdown during a native fault, and crash-loop suppression.
+- On Windows, wait over 60 seconds before using `goat.exe --quit`. The shell and watcher should exit, Explorer should return, and goat should stay closed until an explicit launch or the next configured logon.
+
 - Parallel regression check passed 12 shell runs across 2, 6, 12 and 24 test threads. Repeat with `cargo test -p goat --bin goat --locked --profile fast -- --test-threads=12`. Graphics tests share a single WinRT dispatcher.
 - In a disposable copy of the scripts and output folder, replace the manifest SHA-256 with 64 zeros. VerifyOnly must return a nonzero exit code and report a hash mismatch. The unmodified copy must return 0 in a fresh PowerShell process.
 - `cargo clippy --workspace --locked --message-format=short -- -D warnings` → **PASS** (exit `0`, `0` warnings)
-- `cargo test --workspace --locked --profile fast` → **PASS** (exit `0`, **`1,757 passed; 0 failed; 106 ignored`** across 8 test suites)
+- `cargo test --workspace --locked --profile fast` → **PASS** (exit `0`, **`1,761 passed; 0 failed; 106 ignored`** across 9 test suites)
 - `cargo test -p goat-island --features store --locked --profile fast` → **PASS** (exit `0`, **`1,376 passed; 0 failed; 105 ignored`**)
-- `.\scripts\build.ps1 -Mode Task -TaskId M8` → **PASS** (exit `0`, `DELIVERY_EXE: out/.staging/goat-b81a86db.exe`, `PENDING_LOCKED`)
-- `.\scripts\verify.ps1 -ExePath .\out\.staging\goat-b81a86db.exe` → **PASS** (exit `0`, `MANIFEST_TASK: M8`, `MANIFEST_HASH_MATCH: True`)
-- `.\scripts\rollback.ps1 -WhatIf` → **PASS** (exit `0`, verified LKG binary `out/.lkg/goat-20261231-131040-af34f26c.exe`)
+- `./scripts/build.ps1 -Mode Task -TaskId QuitIntent` → **PASS** (exit `0`)
+- `./scripts/build.ps1 -Mode VerifyOnly` → **PASS** (exit `0`, `MANIFEST_HASH_MATCH: True`)
+- `./scripts/rollback.ps1 -WhatIf` → **PASS** (exit `0`)
 
 ---
 
@@ -17,7 +20,7 @@
 
 | Crate / Target | Command | Passed | Failed | Ignored | Notes |
 | --- | --- | --- | --- | --- | --- |
-| `goat` (`crates/shell` bin) | `cargo test --workspace --locked --profile fast` | 90 | 0 | 0 | CLI, startup, updater CNG/handover/rollback, UI/IME/UIA, switcher, menu, search, settings, corners, hubs |
+| `goat` (`crates/shell` bin) | `cargo test --workspace --locked --profile fast` | 92 | 0 | 0 | CLI, startup, shutdown intent, touchpad scrolling, updater CNG/handover/rollback, UI/IME/UIA, switcher, menu, search, settings, corners, hubs |
 | `goat-compose` | `cargo test --workspace --locked --profile fast` | 5 | 0 | 0 | `Gfx` generation staleness & `Thumbs` bounds/protected/recovery |
 | `goat-core` (lib) | `cargo test --workspace --locked --profile fast` | 170 | 0 | 0 | Config, hubs, layout/snap/corners, tokens, release manifest, stash sync/audit, store, tasks |
 | `goat-core` (`tests/garbage.rs`) | `cargo test --workspace --locked --profile fast` | 6 | 0 | 0 | Fuzz/garbage resilience on fields, releases, network, limits, calendars |
@@ -25,7 +28,8 @@
 | `goat-motion` | `cargo test --workspace --locked --profile fast` | 7 | 0 | 0 | Spring physics & reduced-motion instant settle |
 | `goat-platform` | `cargo test --workspace --locked --profile fast` | 97 | 0 | 3 | Clipboard bounds, taskbar journal/limiter, process policy, WinHTTP, snap/corners, `virtual_desktop_batch` |
 | `goat-shapes` | `cargo test --workspace --locked --profile fast` | 4 | 0 | 0 | Color contrast & HSL math |
-| **Workspace Total** | **`cargo test --workspace --locked --profile fast`** | **1,757** | **0** | **106** | **Exit `0`** |
+| `goat-sync` | `cargo test --workspace --locked --profile fast` | 2 | 0 | 0 | Shared capability matrix and fallback settings |
+| **Workspace Total** | **`cargo test --workspace --locked --profile fast`** | **1,761** | **0** | **106** | **Exit `0`** |
 | `goat-island` (`store` variant) | `cargo test -p goat-island --features store --locked --profile fast` | 1,376 | 0 | 105 | **Exit `0`** |
 
 ---
@@ -34,7 +38,7 @@
 
 | ID | Requirement / Scope | Automated Coverage (Verified `PASS`) | Live Windows VM / Hardware / Signing Gate (`BLOCKED` Preconditions) |
 | --- | --- | --- | --- |
-| **T01** | **Build Pipeline, Clippy & Artifact Integrity (`M0A`, `B01–B07`)** | `scripts/build.ps1 -Mode Task -TaskId M8` (`exit 0`, `PENDING_LOCKED`); `cargo clippy --workspace --locked -- -D warnings` (`0` warnings); `scripts/verify.ps1 -ExePath .\out\.staging\goat-b81a86db.exe` (`exit 0`); `scripts/rollback.ps1 -WhatIf` (`exit 0`). | **SignPath Authenticode (`BLOCKED`):** Requires SignPath eligibility approval, `production-release` secrets/vars, and clean tagged `main` commit (`docs/release/SIGNING_SETUP.md`). |
+| **T01** | **Build Pipeline, Clippy & Artifact Integrity (`M0A`, `B01–B07`)** | `scripts/build.ps1 -Mode Task -TaskId QuitIntent` (`exit 0`); `cargo clippy --workspace --locked -- -D warnings` (`0` warnings); `scripts/build.ps1 -Mode VerifyOnly` (`exit 0`); `scripts/rollback.ps1 -WhatIf` (`exit 0`). | **SignPath Authenticode (`BLOCKED`):** Requires SignPath eligibility approval, `production-release` secrets/vars, and clean tagged `main` commit (`docs/release/SIGNING_SETUP.md`). |
 | **T02** | **Coexist Default & Safe CLI Lifecycle (`WP01`, `M1`)** | `config::tests::new_user_defaults_opt_out_of_alt_tab_and_ai_while_preserving_saved_overrides`; `cli_tests::{trial_never_reuses_existing_data, reset_settings_requires_yes_and_preserves_user_lists}`. | **Live `--install`/`--uninstall`/`--restart` (`BLOCKED`):** Requires clean Windows 11 VM to test Start Menu shortcut, ARP entry, and file removal. |
 | **T03** | **PID + Creation-Time Guard & Crash-Loop Safe Mode (`WP01`)** | `util::tests::{process_identity_and_open_verified_check_create_time_and_session, process_lived_secs_computes_from_filetime}`; `guard::tests::{parse_guard_target_handles_full_identity_legacy_pid_and_rejects_malformed, guard_never_restarts_normal_exit_or_crash_loop, ended_returns_true_immediately_on_identity_mismatch}`; `store::tests::crash_tracker_trips_and_clears_safe_mode`. | **Live process kill & 3-crash recovery (`BLOCKED`):** Requires Windows VM where killing `goat.exe` under `replace_taskbar = true` verifies `--guard` restore & persistent safe mode UI. |
 | **T04** | **Taskbar Journal & Bounded Explorer Re-Hide (`WP01`)** | `store::tests::taskbar_journal_roundtrip_and_legacy`; `taskbar::tests::{journal_takeover_legacy_migration_and_idempotent_restore, rehide_limiter_caps_at_five_per_ten_seconds}`. | **Live Explorer crash/restart loop (`BLOCKED`):** Requires Windows VM (`show_desktop_minimizes_and_restores_a_window`, `the_run_window_comes_to_the_front` `#[ignore]` live tests). |

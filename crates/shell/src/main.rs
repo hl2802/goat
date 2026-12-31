@@ -67,7 +67,9 @@ fn main() {
         "" | "--try" | "--safe-mode" => run(first == "--try", first == "--safe-mode"),
         "--restart" => {
             if let Some(pid) = win::call(win::Call::Quit) {
-                guard::ended(pid, Duration::from_secs(10));
+                if !guard::ended(pid, Duration::from_secs(10)) {
+                    std::process::exit(1);
+                }
             }
             run(false, arg(1) == "--safe-mode");
         }
@@ -91,7 +93,9 @@ fn main() {
         "--quit" => {
             // Come back only when it is gone, so that whatever follows can start a new one.
             if let Some(pid) = win::call(win::Call::Quit) {
-                guard::ended(pid, Duration::from_secs(10));
+                if !guard::ended(pid, Duration::from_secs(10)) {
+                    std::process::exit(1);
+                }
             }
             let data_dir = util::data_dir();
             let mut tracker = goat_core::store::CrashTracker::load_from(&data_dir);

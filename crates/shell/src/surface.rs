@@ -65,10 +65,15 @@ struct Body {
     focus: Option<Frame>,
     caret: Option<Caret>,
     thumb: SpriteVisual,
+    last_thumb_flash: Option<Instant>,
     area: Rect,
     total: f32,
     scroll: f32,
     out: Out,
+}
+
+fn thumb_height(view: f32, total: f32) -> f32 {
+    (view * view / total.max(1.0)).max(24.0).min(view)
 }
 
 impl Body {
@@ -86,10 +91,12 @@ impl Body {
         scroller.Children()?.InsertAtTop(&hover.visual)?;
         let thumb = c.CreateSpriteVisual()?;
         thumb.SetBrush(&c.CreateColorBrushWithColor(goat_compose::glass::ui_color(cx.st.pal.faint))?)?;
+        thumb.SetSize(Vector2 { X: (3.0 * k).round(), Y: thumb_height(area.h, total) * k })?;
+        thumb.SetOffset(Vector3 { X: ((area.w - 4.0) * k).round(), Y: 0.0, Z: 0.0 })?;
         thumb.SetOpacity(0.0)?;
         clip.Children()?.InsertAtTop(&thumb)?;
         host.Children()?.InsertAtTop(&clip)?;
-        Ok(Body { clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, caret: None, thumb, area, total, scroll: 0.0, out: Out::default() })
+        Ok(Body { clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, caret: None, thumb, last_thumb_flash: None, area, total, scroll: 0.0, out: Out::default() })
     }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
         let k = cx.scale;
@@ -97,6 +104,9 @@ impl Body {
         let last = ((self.total / tile).ceil() as i32 - 1).max(0);
         let from = (((self.scroll - tile * 0.5) / tile).floor() as i32).clamp(0, last);
         let to = (((self.scroll + self.area.h + tile * 0.5) / tile).floor() as i32).clamp(0, last);
+        if !again && matches!(w, What::Settings(_)) && (from..=to).all(|i| self.strips.contains_key(&i)) {
+            return Ok(());
+        }
         let kids = self.scroller.Children()?;
         self.strips.retain(|i, l| {
             let keep = (from - !again as i32..=to + !again as i32).contains(i);
@@ -181,12 +191,18 @@ impl Body {
     fn limit(&self) -> f32 {
         (self.total - self.area.h).max(0.0)
     }
-    /// Put the mark on the right edge where the scrolling has got to.
-    fn mark(&self, k: f32, spring: Option<Spring>) -> Result<()> {
-        let h = (self.area.h * self.area.h / self.total.max(1.0)).max(24.0);
-        let y = (self.area.h - h) * self.scroll / self.limit().max(1.0);
-        self.thumb.SetSize(Vector2 { X: (3.0 * k).round(), Y: h * k })?;
-        glide(&self.thumb, ((self.area.w - 4.0) * k).round(), y * k, spring)
+    fn position(&self, w: &What, k: f32, spring: Option<Spring>) -> Result<()> {
+        let pixels = (self.scroll * k).round();
+        let x = ((self.area.w - 4.0) * k).round();
+        let travel = (self.area.h - thumb_height(self.area.h, self.total)) * k;
+        // Windows already supplies momentum. Retargeting a spring per sample lags behind the finger.
+        if matches!(w, What::Settings(_)) {
+            let y = travel * pixels / (self.limit() * k).round().max(1.0);
+            self.scroller.SetOffset(Vector3 { X: 0.0, Y: -pixels, Z: 0.0 })?;
+            return self.thumb.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 });
+        }
+        glide(&self.scroller, 0.0, -pixels, spring)?;
+        glide(&self.thumb, x, travel * self.scroll / self.limit().max(1.0), spring)
     }
     fn go(&mut self, cx: &Cx, w: &What, to: f32, spring: Option<Spring>) -> Result<()> {
         let to = to.clamp(0.0, self.limit());
@@ -195,22 +211,25 @@ impl Body {
         }
         self.scroll = to;
         self.paint(cx, w, false)?;
-        glide(&self.scroller, 0.0, -(to * cx.scale).round(), spring)?;
-        // Show for a moment where we are.
-        self.mark(cx.scale, spring)?;
+        self.position(w, cx.scale, spring)?;
+        // Refresh before the opacity plateau ends, not on every touchpad sample.
+        if matches!(w, What::Settings(_)) && self.last_thumb_flash.is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
+            return Ok(());
+        }
         let a = cx.gfx.compositor.CreateScalarKeyFrameAnimation()?;
         for (t, v) in [(0.1, 1.0), (0.6, 1.0), (1.0, 0.0)] {
             a.InsertKeyFrame(t, v)?;
         }
         a.SetDuration(goat_compose::glass::span(Duration::from_millis(900)))?;
-        self.thumb.StartAnimation(h!("Opacity"), &a)
+        self.thumb.StartAnimation(h!("Opacity"), &a)?;
+        self.last_thumb_flash = Some(Instant::now());
+        Ok(())
     }
     /// Begin where the page before this one had got to.
     fn resume(&mut self, cx: &Cx, w: &What, at: f32) -> Result<()> {
         self.scroll = at.clamp(0.0, self.limit());
         self.paint(cx, w, false)?;
-        glide(&self.scroller, 0.0, -(self.scroll * cx.scale).round(), None)?;
-        self.mark(cx.scale, None)
+        self.position(w, cx.scale, None)
     }
 }
 
@@ -337,10 +356,10 @@ impl Page {
                     } else if let Some(old) = was {
                         self.drop_part(&old.clip);
                         b.scroll = old.scroll.clamp(0.0, b.limit());
-                        glide(&b.scroller, 0.0, -(b.scroll * k).round(), None)?;
                     }
-                    // It must be in its place before it is seen for the first time.
-                    b.mark(k, None)?;
+                    if b.scroll > 0.0 {
+                        b.position(w, k, None)?;
+                    }
                     self.body = Some(b);
                 }
                 self.body.as_mut().unwrap().paint(cx, w, true)?;
@@ -890,6 +909,35 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn settings_touchpad_moves_content_and_thumb_together() {
+        crate::ui::with_test_gfx(|gfx| {
+            let look = goat_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+            let st = State::new(Default::default(), look);
+            let lens = Lens::new(gfx).unwrap();
+            let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+            let w = What::Settings(crate::state::Page::General);
+            let host = gfx.compositor.CreateContainerVisual().unwrap();
+            for scale in [1.0, 1.25, 1.5] {
+                let cx = Cx { gfx, st: &st, motion: Motion::default(), ctx, scale, lens: &lens };
+                let mut b = Body::new(&cx, &host, rect(0.0, 0.0, 540.0, 400.0), 1600.0).unwrap();
+                b.paint(&cx, &w, true).unwrap();
+                let strip_count = b.strips.len();
+                for i in 1..=240 {
+                    b.go(&cx, &w, b.scroll + 0.75, cx.motion.follow()).unwrap();
+                    assert_eq!(b.scroll, i as f32 * 0.75);
+                }
+                assert_eq!(b.strips.len(), strip_count);
+                for to in [180.0, 9000.0, 456.25, -2.0] {
+                    b.go(&cx, &w, to, cx.motion.follow()).unwrap();
+                    let pixels = (to.clamp(0.0, 1200.0) * scale).round();
+                    assert_eq!(b.scroller.Offset().unwrap().Y, -pixels);
+                    assert!((b.thumb.Offset().unwrap().Y - pixels / 4.0).abs() < 0.01);
+                }
+            }
+        });
+    }
+
     #[test]
     fn strips_meet_without_sharing_a_pixel() {
         for screen in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 3.0] {

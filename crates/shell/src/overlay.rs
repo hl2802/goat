@@ -413,6 +413,14 @@ impl Overlay {
         let rect_of = |p: &Panel| {
             let s = views::size(st, &sh, cx.ctx, &p.what);
             match &p.what {
+                What::Settings(_) => {
+                    let mut r = layout::middle(cx.ctx, s);
+                    if let Some((x, y)) = st.settings_pos {
+                        r.x = x.clamp(layout::MARGIN, (cx.ctx.w - r.w - layout::MARGIN).max(layout::MARGIN));
+                        r.y = y.clamp(layout::MARGIN, (cx.ctx.h - r.h - layout::MARGIN).max(layout::MARGIN));
+                    }
+                    r
+                }
                 w if in_the_middle(w) => layout::middle(cx.ctx, s),
                 What::Menu(_) => layout::at(st, cx.ctx, p.from.x, p.from.y, s),
                 // Magnified apps reach above the bar.
@@ -426,7 +434,7 @@ impl Overlay {
             match (slot.as_mut(), want) {
                 (Some(s), Some(p)) => {
                     let r = rect_of(&p);
-                    let jump = matches!(p.what, What::Menu(_)) && s.what != p.what;
+                    let jump = (matches!(p.what, What::Menu(_)) && s.what != p.what) || (st.settings_dragging && matches!(p.what, What::Settings(_)));
                     // From one app to the next the pointer is waiting for the pictures.
                     let quick = s.what == p.what || matches!((&s.what, &p.what), (What::Windows(_), What::Windows(_)));
                     s.update(&cx, &p.what, r, dirty, if jump { None } else { motion.follow().filter(|_| quick).or(motion.panel()) })?;

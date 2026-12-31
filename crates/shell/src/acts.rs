@@ -511,10 +511,23 @@ impl App {
                 self.st.claude_ready = crate::install::claude_ready();
                 self.dirty |= topic::VIEW | topic::LIMITS;
             }
-            Act::IslandSettings => {
-                if let Some(island) = &self.island {
-                    island.settings();
+            Act::IslandSet(table, key, value) => match goat_island::save_island_setting(table, key, &value) {
+                Ok(snap) => {
+                    self.st.island_cfg = snap;
+                    self.dirty |= topic::VIEW;
                 }
+                Err(e) => self.say(tr("That did not work"), &e),
+            },
+            Act::IslandTogglePanel(panel) => match goat_island::toggle_island_panel(panel) {
+                Ok(snap) => {
+                    self.st.island_cfg = snap;
+                    self.dirty |= topic::VIEW;
+                }
+                Err(e) => self.say(tr("That did not work"), &e),
+            },
+            Act::IslandSection(sec) => {
+                self.st.island_section = sec;
+                self.dirty |= topic::VIEW;
             }
             Act::ExitSafeMode => self.exit_safe_mode(),
             Act::PauseClipboard => {
