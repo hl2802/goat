@@ -82,6 +82,12 @@ pub fn add(dev: &RenderDevice, aumid: String, size: (u32, u32), pixels: &[u8]) {
     };
 }
 
+/// Releases all cached D2D bitmaps and stops the icon loader thread before shutdown.
+pub fn clear() {
+    ICONS.with_borrow_mut(HashMap::clear);
+    ASK.with_borrow_mut(|a| *a = None);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

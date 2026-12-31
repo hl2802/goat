@@ -418,6 +418,7 @@ impl Drop for Island {
                 log::debug(&format!("Closing Island: {e}"));
             }
         }
+        ui::app_icons::clear();
     }
 }
 

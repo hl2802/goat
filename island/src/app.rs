@@ -3290,7 +3290,7 @@ impl Drop for App {
         if let Some(h) = self.brightness.take() {
             sources::unregister_brightness(h);
         }
-
+        crate::ui::app_icons::clear();
     }
 }
 
