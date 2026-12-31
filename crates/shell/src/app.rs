@@ -37,6 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// Things that happen at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tick {
+    Startup,
     Minute,
     Second,
     Stats,
@@ -85,6 +86,7 @@ pub enum Tick {
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
     GpuRecover,
+    CornerDwell,
 }
 
 struct TrayMenu {
@@ -245,6 +247,8 @@ pub struct App {
     pub revealed: Option<isize>,
     pub game: bool,
     visible: bool,
+    display_on: bool,
+    locked: bool,
     /// The player whose sound moves the bars.
     listening: Option<String>,
     used: (String, i64),
@@ -279,6 +283,9 @@ pub struct App {
     last_clip_sync_rev: u64,
     last_effective_profile: PerformanceProfile,
     gpu_recovery: goat_island::GpuRecoveryState,
+    pub corner_epoch: Instant,
+    pub(crate) corner_dwell: Option<(isize, goat_core::layout::Corner, i32, i32, bool)>,
+    pending_files_gen: u64,
     quit: bool,
 }
 
@@ -337,9 +344,12 @@ impl App {
         st.own = store::load(&file("events.json"));
         st.stash = store::load(&file("stash.json"));
         st.screen = store::load(&file("screen.json"));
+        st.profiles = store::WorkspaceProfileStore::load_from(&util::data_dir());
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
-        st.autostart = crate::install::autostart();
+        if !st.cfg.general.welcomed {
+            st.autostart = crate::install::autostart();
+        }
         st.safe_mode = run.safe_mode;
         st.persistent_safe_mode = run.persistent_safe_mode;
         st.high_contrast = is_high_contrast();
@@ -429,6 +439,8 @@ impl App {
             revealed: None,
             game: false,
             visible: true,
+            display_on: true,
+            locked: false,
             listening: None,
             used: (String::new(), util::now()),
             said: (String::new(), Instant::now()),
@@ -451,6 +463,9 @@ impl App {
             last_clip_sync_rev,
             last_effective_profile,
             gpu_recovery: goat_island::GpuRecoveryState::new(initial_gen),
+            corner_epoch: Instant::now(),
+            corner_dwell: None,
+            pending_files_gen: 0,
             quit: false,
         };
         a.tidy();
@@ -462,18 +477,14 @@ impl App {
         a.windows();
         a.build()?;
         a.sync_hub_guards(false);
-        // take_over reserves space after asking Explorer to hide its bar. Reserving it
-        // in build would queue a strip helper per screen ahead of that request.
-        a.take_over();
-        // Everything else arrives while the bar is already there.
+        // Let both surfaces present before scanning applications or querying the scheduler.
         wins::watch(a.link.post(Msg::Windows));
         os::privacy::watch(a.link.post(Msg::InUse));
         os::apps::watch(a.link.post(|()| Msg::AppsChanged));
-        a.refresh_apps();
-        a.wallpaper();
+        a.after(Tick::Startup, 350);
         a.power();
         let now = Instant::now();
-        for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
+        for t in [Tick::Minute, Tick::Look] {
             a.at(t, now);
         }
         a.arrived();
@@ -756,6 +767,13 @@ impl App {
 
     fn tick(&mut self, t: Tick) {
         match t {
+            Tick::Startup => {
+                self.refresh_apps();
+                self.wallpaper();
+                for t in [Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents] {
+                    self.after(t, 1000);
+                }
+            }
             Tick::Minute => {
                 self.st.now = util::local_now();
                 self.dirty |= topic::CLOCK | topic::AGENDA;
@@ -846,6 +864,7 @@ impl App {
             Tick::Files => {
                 let q = self.st.draft(Field::Search).trim().to_string();
                 if self.st.cfg.search.files && q.chars().count() >= 2 {
+                    self.pending_files_gen = self.st.search_generation;
                     jobs::files(&self.link, q);
                 }
             }
@@ -937,10 +956,22 @@ impl App {
             }
             Tick::TrayMenu => self.tray_foreground(true),
             Tick::GpuRecover => self.attempt_gpu_recovery(),
+            Tick::CornerDwell => self.evaluate_smart_corner_dwell(),
         }
     }
 
     // What the system says.
+
+    fn update_visibility(&mut self, on: bool) {
+        self.screen_time();
+        self.display_on = on;
+        self.visible = session_visible(on, self.locked);
+        self.dirty |= topic::CLOCK;
+        self.sync_hub_guards(self.wants_stats());
+        if !on && self.st.adaptive_budget().aggressive_trim {
+            self.later(Tick::Trim, 500);
+        }
+    }
 
     fn event(&mut self, e: Ev) {
         match e {
@@ -973,6 +1004,7 @@ impl App {
                 }
             }
             Ev::Shell(code, h) => self.shell(code, h),
+            Ev::Clipboard if self.locked => {}
             Ev::Clipboard => {
                 if !self.run.restricted() && self.st.cfg.feeds.clipboard {
                     if let Some(rev) = crate::clips::clipboard_sync().begin_capture() {
@@ -1008,15 +1040,25 @@ impl App {
                 self.power();
                 self.refresh_power();
             }
-            Ev::Visible(on) => {
-                self.screen_time();
-                self.visible = on;
-                self.dirty |= topic::CLOCK;
-                self.sync_hub_guards(self.wants_stats());
-                if !on && self.st.adaptive_budget().aggressive_trim {
-                    self.later(Tick::Trim, 500);
+            Ev::SessionLocked(locked) => {
+                if self.locked != locked {
+                    self.locked = locked;
+                    if locked {
+                        self.close(false);
+                        self.cancel(Tick::Paste);
+                        self.cancel(Tick::CornerDwell);
+                        self.corner_dwell = None;
+                        self.st.corner_tracker.reset();
+                        self.after(Tick::Trim, 500);
+                    }
+                    self.take_keys();
+                    if let Some(island) = &self.island {
+                        island.set_session_locked(locked);
+                    }
+                    self.update_visibility(self.display_on);
                 }
             }
+            Ev::Visible(on) => self.update_visibility(on),
             Ev::Power => {
                 if self.power() {
                     self.refresh_power();
@@ -1043,6 +1085,7 @@ impl App {
                 self.save();
             }
             Ev::Call(Call::Quit) => self.quit(),
+            _ if self.locked => {}
             Ev::Call(Call::Show) => self.open(What::Settings(Page::General), None, None),
             Ev::Drop(h, files, text) => self.dropped(h, files, text),
             Ev::Drag(h, at) => self.dragged(h, at),
@@ -1137,6 +1180,8 @@ impl App {
         if self.screens.iter().any(|s| s.input == h) || h == 0 {
             return;
         }
+        self.st.mru.retain(|&x| x != h);
+        self.st.mru.insert(0, h);
         if self.st.active != h {
             self.screen_time();
             self.st.active = h;
@@ -1149,6 +1194,7 @@ impl App {
     pub fn message(&mut self, m: Msg) {
         let st = &mut self.st;
         match m {
+            Msg::Key(_) if self.locked => {}
             Msg::Key(k) => self.key(k),
             Msg::Players(players) => {
                 st.players = players;
@@ -1322,7 +1368,7 @@ impl App {
                 self.dirty |= topic::SEARCH;
             }
             Msg::Files(q, v) => {
-                if st.draft(Field::Search).trim() == q {
+                if self.pending_files_gen == st.search_generation && st.draft(Field::Search).trim() == q {
                     st.results.retain(|h| !matches!(h.icon, IconRef::File(_)));
                     st.results.extend(v.iter().map(crate::search::file_hit));
                     crate::search::sort(&mut st.results);
@@ -1496,6 +1542,7 @@ impl App {
         }
         self.st.monitor = self.screens.first().map_or(0, |s| s.m.id);
         self.st.main = self.st.monitor;
+        self.st.monitors = self.screens.iter().map(|s| s.m.clone()).collect();
         let px = if self.screens.iter().any(|s| s.scale > 1.55) { 96 } else { 64 };
         if crate::icons::SIZE.swap(px, Relaxed) != px {
             self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
@@ -1567,6 +1614,10 @@ impl App {
         }
     }
     fn take_keys(&self) {
+        if self.locked {
+            keys::stop();
+            return;
+        }
         let g = &self.st.cfg.general;
         let on = !self.run.restricted() && !self.game;
         let win_only = !self.run.restricted() && self.game && g.win_key;
@@ -1693,6 +1744,12 @@ impl App {
         let now = Instant::now();
         reconcile_pending_close(&mut st.pending_close, now, |h| wins::is_window_alive(h) && owner.contains_key(&h));
         let had_pending = !st.pending_close.is_empty();
+        if !self.screens.is_empty() {
+            st.monitors = self.screens.iter().map(|s| s.m.clone()).collect();
+        }
+        st.protected_windows = list.iter().filter(|w| wins::protected(w.hwnd)).map(|w| w.hwnd).collect();
+        let hwnds: Vec<isize> = list.iter().map(|w| w.hwnd).collect();
+        st.window_virtual_desktops = wins::virtual_desktop_batch(&hwnds);
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
         if self.panel() == Some(&What::Switcher) {
             let before_len = self.st.switch.len();
@@ -1707,6 +1764,7 @@ impl App {
             self.after(Tick::Windows, 250);
         }
         self.activated();
+        self.st.mru.retain(|h| self.st.owner.contains_key(h));
         // The last window of the app that is being looked at is gone, so there is nothing to look at.
         if matches!(self.panel(), Some(What::Windows(id)) if !self.st.owner.values().any(|o| o == id)) {
             self.close(!self.soft);
@@ -1945,7 +2003,7 @@ impl App {
         }
         self.dirty |= topic::VIEW;
         // A game can keep recentering the pointer until it loses foreground focus.
-        let switcher = what == What::Switcher;
+        let switcher = what == What::Switcher && self.st.switcher_mode == SwitcherMode::AltTab;
         if !self.run.hands_off && (!switcher || self.game || wins::fullscreen(wins::foreground()).is_some() || win::cursor_confined()) {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {
                 let front = wins::foreground();
@@ -1976,6 +2034,7 @@ impl App {
         let _ = self.to.audio.send(audio::Cmd::Watch(watch));
         match w {
             What::Start => {
+                self.st.search_generation = self.st.search_generation.wrapping_add(1);
                 self.st.drafts.insert(Field::Search, TextBox::default());
                 (self.st.results, self.st.selected) = (vec![], 0);
                 self.set_field(Some(Field::Search));
@@ -2041,6 +2100,8 @@ impl App {
         let Some(p) = self.shown.panel.take() else { return };
         if p.what == What::Switcher {
             self.clear_switch();
+        } else if p.what == What::Start {
+            self.st.search_generation = self.st.search_generation.wrapping_add(1);
         }
         self.commit_field();
         self.set_field(None);
@@ -2561,6 +2622,27 @@ impl App {
     pub fn link_host(&self) -> isize {
         self.host
     }
+    pub fn mru_ordered_windows(&self) -> Vec<isize> {
+        let mut out: Vec<isize> = self.st.mru.iter().copied().filter(|h| self.st.owner.contains_key(h)).collect();
+        for w in &self.st.wins {
+            if !out.contains(&w.hwnd) {
+                out.push(w.hwnd);
+            }
+        }
+        out
+    }
+
+    pub fn open_mission_control(&mut self, monitor: isize) {
+        self.windows();
+        self.switch_all = self.mru_ordered_windows();
+        self.st.switch = self.switch_all.clone();
+        self.st.selected = 0;
+        self.st.switcher_mode = SwitcherMode::MissionControl;
+        self.st.drafts.remove(&Field::Filter);
+        let mon = if monitor != 0 { monitor } else { self.here() };
+        self.open(What::Switcher, Some(mon), None);
+    }
+
     /// Whose keyboard it was before a panel took it, or 0.
     pub fn before(&self) -> isize {
         self.before
@@ -2807,8 +2889,14 @@ pub fn start(run: Run) -> Result<()> {
         app.island_hwnd.store(island.hwnd(), Relaxed);
         app.island = Some(island);
     }
+    // Only replace Explorer once both the bar and island have initialized.
+    app.take_over();
     app.main_loop();
     Ok(())
+}
+
+fn session_visible(display_on: bool, locked: bool) -> bool {
+    display_on && !locked
 }
 
 fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BANDS]) -> Option<[f32; os::audio::BANDS]> {
@@ -2818,6 +2906,14 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waking_the_display_does_not_unlock_the_session() {
+        assert!(!session_visible(false, true));
+        assert!(!session_visible(true, true));
+        assert!(!session_visible(false, false));
+        assert!(session_visible(true, false));
+    }
 
     #[test]
     fn step_aside_survives_native_start_menu_until_focus_leaves() {

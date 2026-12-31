@@ -151,6 +151,10 @@ pub fn capture_if_active<T>(enabled: &impl Fn() -> bool, revision: &impl Fn() ->
     Some(captured)
 }
 
+fn decode_clip_png(bytes: &[u8]) -> Option<Pixels> {
+    os::image::decode_bounded(bytes, os::clipboard::MAX_PNG_DIM).ok()
+}
+
 /// Clipboard worker gated by shared `ClipboardSync` `enabled` and `revision` closures.
 pub fn clips_gated(link: &Link, enabled: impl Fn() -> bool + Send + 'static, revision: impl Fn() -> u64 + Send + 'static) -> Sender<()> {
     let (tx, rx) = channel::<()>();
@@ -175,7 +179,7 @@ pub fn clips_gated(link: &Link, enabled: impl Fn() -> bool + Send + 'static, rev
                     os::clipboard::Clip::Text(t) => plain(StashKind::Text(t)),
                     os::clipboard::Clip::Files(f) => plain(StashKind::Files(f)),
                     os::clipboard::Clip::Image(p) => keep_picture(&p, None, &from),
-                    os::clipboard::Clip::Png(b) => keep_picture(&os::image::decode(&b, 0).ok()?, Some(&b), &from),
+                    os::clipboard::Clip::Png(b) => keep_picture(&decode_clip_png(&b)?, Some(&b), &from),
                 })
             });
             if let Some(c) = c {
@@ -1178,5 +1182,45 @@ mod tests {
         drop((a_sub, m_sub));
         assert_eq!(hubs.audio.subscriber_count(), 0);
         assert_eq!(hubs.metrics.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn decode_clip_png_rejects_oversized_png_dimensions_before_allocation() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        fn png_crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            let crc_start = out.len();
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            let crc = png_crc32(&out[crc_start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+
+        // Small PNG payload declaring 20000 x 20000 in IHDR (would allocate ~1.6 GiB if unbounded).
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&20_000u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&20_000u32.to_be_bytes());
+        ihdr[8] = 8; // bit depth
+        ihdr[9] = 6; // RGBA
+        let mut oversized_png = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        push_chunk(&mut oversized_png, b"IHDR", &ihdr);
+        push_chunk(&mut oversized_png, b"IEND", &[]);
+
+        assert!(os::image::decode_bounded(&oversized_png, os::clipboard::MAX_PNG_DIM).is_err());
+        assert!(decode_clip_png(&oversized_png).is_none());
     }
 }

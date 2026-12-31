@@ -61,7 +61,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Carried(w) => st.wins.iter().find(|x| x.hwnd == *w).map_or(String::new(), |x| x.title.clone()),
         What::Settings(_) => tr("Settings").into(),
         What::Welcome(_) => goat_core::APP.into(),
-        What::Switcher => tr("Switch windows").into(),
+        What::Switcher => if st.switcher_mode == SwitcherMode::MissionControl { tr("Mission control") } else { tr("Switch windows") }.into(),
         What::Menu(Menu::Uninstall(id)) => menu::question(st, id),
         What::Menu(_) => tr("Menu").into(),
         What::Tip(t) => t.clone(),
@@ -91,7 +91,7 @@ pub fn topics(w: &What) -> u32 {
         What::Clips => LISTS | ICONS | EDIT | VIEW | CLOCK,
         What::Shot => PILL | LISTS | ICONS | VIEW,
         What::Update => UPDATE | VIEW,
-        What::Switcher => VIEW | ICONS | EDIT,
+        What::Switcher => VIEW | ICONS | EDIT | APPS,
         What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER,
         What::Weather => WEATHER,
         What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA,
@@ -150,6 +150,7 @@ pub fn key(st: &State, w: &What) -> Key {
         // The results are chrome, not a list, and the panel changes size: a page change.
         What::Start => (format!("start{}", st.draft(Field::Search).is_empty()), String::new()),
         What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
+        What::Switcher => (format!("switcher{:?}{}", st.switcher_mode, st.draft(Field::Filter).is_empty()), String::new()),
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
         w => (format!("{w:?}"), String::new()),
     };

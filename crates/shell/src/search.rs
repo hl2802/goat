@@ -1,8 +1,10 @@
-//! What typing in Start finds.
+//! What typing in Start (Universal Command Palette) finds.
 use crate::state::*;
 use crate::ui::g;
 use goat_core::i18n::tr;
+use goat_core::layout::SnapPreset;
 use goat_core::removal::Remove;
+use goat_core::stash::StashKind;
 use goat_core::{calc, quickadd, search};
 
 /// Pages of Windows settings people look for, with words they might type.
@@ -119,7 +121,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             v.push(app_hit(st, &a.id, s + known));
         }
     }
-    let commands: [(&'static str, char, Act); 13] = [
+    let mut commands: Vec<(&'static str, char, Act)> = vec![
         ("Settings", g::SETTINGS, Act::Open(What::Settings(Page::General))),
         ("Lock", g::LOCK, Act::Session(Session::Lock)),
         ("Sleep", g::MOON, Act::Session(Session::Sleep)),
@@ -133,13 +135,31 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         ("Colour picker", g::PICKER, Act::ColorPicker),
         ("Task Manager", g::SPEED, Act::Url("taskmgr.exe".into())),
         ("Weather", g::SUN, Act::Open(What::Weather)),
+        ("Mission control", g::APPS, Act::MissionControl),
+        ("Show desktop", g::SCREEN, Act::ShowDesktop),
+        ("Diagnostics", g::INFO, Act::Open(What::Settings(Page::Diagnostics))),
+        ("Privacy", g::SHIELD, Act::Open(What::Settings(Page::Privacy))),
     ];
+    if st.active != 0 {
+        commands.push(("Snap left", g::LEFT, Act::SnapWindow(st.active, SnapPreset::HalfLeft)));
+        commands.push(("Snap right", g::RIGHT, Act::SnapWindow(st.active, SnapPreset::HalfRight)));
+        commands.push(("Center window", g::WINDOW, Act::SnapWindow(st.active, SnapPreset::Center)));
+        commands.push(("Always on top", g::PIN, Act::ToggleTopmost(st.active)));
+        if st.snap_undo.peek(st.active).is_some() {
+            commands.push(("Undo snap", g::BACK, Act::UndoSnap(st.active)));
+        }
+    }
     for (name, glyph, act) in commands {
         if name == "Weather" && st.weather.is_none() {
             continue;
         }
         if let Some(s) = search::score(q, tr(name)).max(search::score(q, name)) {
             v.push(hit(tr(name), goat_core::APP, IconRef::Glyph(glyph), tr("Command"), act, s - 30));
+        }
+    }
+    for p in &st.profiles.profiles {
+        if let Some(s) = search::score(q, &p.name) {
+            v.push(hit(&p.name, tr("Workspace profile"), IconRef::Glyph(g::APPS), tr("Profile"), Act::ApplyProfile(p.id.clone()), s - 20));
         }
     }
     for (name, url, glyph) in PAGES {
@@ -151,7 +171,37 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         if q.chars().count() >= 3 {
             if let Some(s) = search::score(q, &w.title).filter(|s| *s > 100) {
                 let id = st.owner.get(&w.hwnd).cloned().unwrap_or_default();
-                v.push(hit(&w.title, &st.app_name(&id), IconRef::App(id), tr("Open window"), Act::Window(w.hwnd), s - 70));
+                let mut h = hit(&w.title, &st.app_name(&id), IconRef::App(id), tr("Open window"), Act::Window(w.hwnd), s - 70);
+                h.more = vec![
+                    (g::WINDOW, tr("Window actions"), Act::WindowPalette(w.hwnd)),
+                    (g::CLOSE, tr("Close"), Act::CloseWindow(w.hwnd)),
+                ];
+                v.push(h);
+            }
+        }
+    }
+    if st.cfg.feeds.clipboard && !st.clip_paused && !st.safe_mode && q.chars().count() >= 2 {
+        for item in st.stash.items.iter().take(40) {
+            let (title, icon) = match &item.kind {
+                StashKind::Text(_) => {
+                    let line = item.line();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let short: String = line.chars().take(80).collect();
+                    (short, IconRef::Glyph(g::STASH))
+                }
+                StashKind::Files(files) if !files.is_empty() => {
+                    let first = &files[0];
+                    let name = std::path::Path::new(first).file_name().and_then(|n| n.to_str()).unwrap_or(first).to_string();
+                    (name, IconRef::File(first.clone()))
+                }
+                _ => continue,
+            };
+            if let Some(s) = search::score(q, &title) {
+                let mut h = hit(&title, tr("Clipboard"), icon, tr("Clipboard"), Act::Paste(item.id), s - 60);
+                h.more = vec![(g::COPY, tr("Copy"), Act::StashCopy(item.id))];
+                v.push(h);
             }
         }
     }
@@ -162,6 +212,15 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
     v.push(hit(q, &tr("Search with {}").replace("{}", e.name()), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(e.url(q)), 40));
     sort(&mut v);
     v
+}
+
+/// Computes search results only if `generation` still matches `st.search_generation` (async QUERY cancellation guard).
+pub fn results_for_generation(st: &State, query: &str, generation: u64) -> Option<(u64, Vec<Hit>)> {
+    if st.search_generation != generation {
+        return None;
+    }
+    let hits = results(st, query);
+    (st.search_generation == generation).then_some((generation, hits))
 }
 pub fn sort(v: &mut [Hit]) {
     v.sort_by(|a, b| b.score.cmp(&a.score).then(a.title.len().cmp(&b.title.len())));
@@ -258,5 +317,58 @@ mod tests {
         let after = refresh(&st, "notep", &prev);
         assert!(!after.iter().any(|h| matches!(&h.act, Act::Launch(id) if id == "notepad")));
         assert!(after.iter().any(|h| matches!(&h.icon, IconRef::File(p) if p == r"C:\notes.txt")));
+    }
+
+    #[test]
+    fn workspace_profiles_and_window_palette_actions_appear_in_results() {
+        let mut st = state();
+        st.wins.push(goat_platform::wins::Win { hwnd: 77, title: "Cargo Build Log".into(), aumid: "WT".into(), exe: String::new(), pid: 5, minimized: false, monitor: 1 });
+        st.owner.insert(77, "WT".into());
+
+        let profile_hits = results(&st, "coding");
+        assert!(profile_hits.iter().any(|h| matches!(&h.act, Act::ApplyProfile(id) if id == "coding")));
+
+        let win_hits = results(&st, "cargo build");
+        let win_hit = win_hits.iter().find(|h| matches!(h.act, Act::Window(77))).expect("window hit");
+        assert!(win_hit.more.iter().any(|m| matches!(m.2, Act::WindowPalette(77))));
+    }
+
+    #[test]
+    fn clipboard_hits_respect_enabled_unpaused_and_not_safe_mode() {
+        let mut st = state();
+        st.stash.push(StashKind::Text("secret harbour tide table".into()), 100, None);
+        st.stash.push(StashKind::Code { code: "998877".into(), from: "Auth".into() }, 101, None);
+
+        // Enabled, unpaused, not safe mode -> text shows up, code never leaks.
+        st.cfg.feeds.clipboard = true;
+        st.clip_paused = false;
+        st.safe_mode = false;
+        let hits = results(&st, "harbour");
+        assert!(hits.iter().any(|h| matches!(h.act, Act::Paste(_))));
+        assert!(results(&st, "998877").iter().all(|h| !matches!(h.act, Act::Paste(_))));
+
+        // Disabled -> never included.
+        st.cfg.feeds.clipboard = false;
+        assert!(results(&st, "harbour").iter().all(|h| !matches!(h.act, Act::Paste(_))));
+        st.cfg.feeds.clipboard = true;
+
+        // Paused -> never included.
+        st.clip_paused = true;
+        assert!(results(&st, "harbour").iter().all(|h| !matches!(h.act, Act::Paste(_))));
+        st.clip_paused = false;
+
+        // Safe mode -> never included.
+        st.safe_mode = true;
+        assert!(results(&st, "harbour").iter().all(|h| !matches!(h.act, Act::Paste(_))));
+    }
+
+    #[test]
+    fn results_for_generation_cancels_stale_queries() {
+        let mut st = state();
+        st.search_generation = 5;
+        assert!(results_for_generation(&st, "notepad", 4).is_none());
+        let (gen_id, hits) = results_for_generation(&st, "notepad", 5).expect("matching generation");
+        assert_eq!(gen_id, 5);
+        assert!(!hits.is_empty());
     }
 }

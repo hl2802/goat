@@ -7,6 +7,7 @@ mod guard;
 mod icons;
 mod input;
 mod install;
+mod startup;
 mod jobs;
 mod layout;
 mod overlay;
@@ -36,6 +37,7 @@ const HELP: &str = "goat [option]
   --reset-settings --yes  back up and reset config.toml files (preserves notes and tasks)
   --quit               end the running copy
   --restore            bring the Windows taskbar back
+  --enable-startup     start goat at sign-in for this user
   --install            copy to your programs, with a shortcut
   --uninstall          remove that copy
   --version";
@@ -47,7 +49,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
     let first = arg(0);
-    if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version" | "--diagnostics" | "--reset-settings" | "--handover") {
+    if matches!(first, "--enable-startup" | "--render" | "--help" | "-h" | "/?" | "--version" | "--diagnostics" | "--reset-settings" | "--handover") {
         // A program without a console can still write to the one it was started from.
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
@@ -98,11 +100,19 @@ fn main() {
                 let _ = tracker.save_to(&data_dir);
             }
         }
+        "--enable-startup" => {
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+            end(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() });
+            if let Err(e) = install::set_autostart(true) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
         "--install" => end(install::install()),
         "--uninstall" => end(install::uninstall()),
         "--claude-statusline" => install::claude_line(),
         "--handover" => {
-            if let Err(e) = update::handover(arg(1), arg(2)) {
+            if let Err(e) = update::handover_with_nonce(arg(1), arg(2), arg(3)) {
                 eprintln!("{e}");
                 std::process::exit(2);
             }

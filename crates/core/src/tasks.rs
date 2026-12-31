@@ -162,6 +162,20 @@ pub fn own_shortcut<'a>(aumid: &str, shortcuts: &'a [Shortcut], apps: &[(&str, &
     (s.program.is_empty() && !s.file.is_empty() && !apps.iter().any(|a| a.0.eq_ignore_ascii_case(aumid))).then_some(&s.file)
 }
 
+/// Canonical grouping key for Window Switcher 2.0 and Mission Control:
+/// prefers normalized non-empty AUMID, falling back to normalized executable path.
+pub fn window_group_key(aumid: &str, exe: &str) -> String {
+    let a = aumid.trim();
+    if !a.is_empty() {
+        return a.to_ascii_lowercase();
+    }
+    let e = exe.trim();
+    if !e.is_empty() {
+        return e.to_ascii_lowercase();
+    }
+    String::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,5 +311,12 @@ mod tests {
         assert_eq!(match_app("", r"C:\L\Discord\app-1.0\Tool.exe", &apps), None);
         assert_eq!(match_app("Unknown", r"C:\L\tool.exe", &apps), None);
         assert_eq!(match_app("", "", &[("a", "")]), None);
+    }
+
+    #[test]
+    fn window_group_key_prefers_aumid_and_normalizes_case() {
+        assert_eq!(window_group_key(" Microsoft.WindowsTerminal ", r"C:\Windows\wt.exe"), "microsoft.windowsterminal");
+        assert_eq!(window_group_key("", r" C:\Program Files\App\App.EXE "), r"c:\program files\app\app.exe");
+        assert_eq!(window_group_key("   ", ""), "");
     }
 }

@@ -1,9 +1,10 @@
-//! Right-click menus.
+//! Right-click menus and Window Action Palette.
 use crate::search;
 use crate::state::*;
 use crate::ui::*;
 use goat_compose::painter::Shared;
 use goat_core::i18n::tr;
+use goat_core::layout::SnapPreset;
 use goat_core::rect;
 use goat_core::removal::{self, Remove};
 use goat_core::stash::StashKind;
@@ -21,6 +22,36 @@ const QUESTION: char = ' ';
 /// Leaves the place of the icon empty.
 const NONE: char = '\0';
 
+pub fn snap_preset_label(preset: SnapPreset) -> &'static str {
+    match preset {
+        SnapPreset::HalfLeft => tr("Snap left"),
+        SnapPreset::HalfRight => tr("Snap right"),
+        SnapPreset::ThirdLeft => tr("Third left"),
+        SnapPreset::ThirdCenter => tr("Third center"),
+        SnapPreset::ThirdRight => tr("Third right"),
+        SnapPreset::TwoThirdsLeft => tr("Two thirds left"),
+        SnapPreset::TwoThirdsRight => tr("Two thirds right"),
+        SnapPreset::QuarterTopLeft => tr("Top left quarter"),
+        SnapPreset::QuarterTopRight => tr("Top right quarter"),
+        SnapPreset::QuarterBottomLeft => tr("Bottom left quarter"),
+        SnapPreset::QuarterBottomRight => tr("Bottom right quarter"),
+        SnapPreset::UltrawideLeft => tr("Ultrawide left"),
+        SnapPreset::UltrawideCenter => tr("Ultrawide center"),
+        SnapPreset::UltrawideRight => tr("Ultrawide right"),
+        SnapPreset::Center => tr("Center window"),
+    }
+}
+
+fn snap_preset_glyph(preset: SnapPreset) -> char {
+    match preset {
+        SnapPreset::HalfLeft | SnapPreset::ThirdLeft | SnapPreset::TwoThirdsLeft | SnapPreset::UltrawideLeft => g::LEFT,
+        SnapPreset::HalfRight | SnapPreset::ThirdRight | SnapPreset::TwoThirdsRight | SnapPreset::UltrawideRight => g::RIGHT,
+        SnapPreset::QuarterTopLeft | SnapPreset::QuarterTopRight => g::UP,
+        SnapPreset::QuarterBottomLeft | SnapPreset::QuarterBottomRight => g::DOWN,
+        SnapPreset::ThirdCenter | SnapPreset::UltrawideCenter | SnapPreset::Center => g::WINDOW,
+    }
+}
+
 /// Names what the uninstaller belongs to, which may be more than the app that was clicked.
 pub fn question(st: &State, id: &str) -> String {
     let name = match st.app(id).map(|a| &a.remove) {
@@ -35,7 +66,8 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
     match m {
         Menu::App(id) => {
             let t = st.tasks.iter().find(|t| t.id == *id);
-            let windows = st.windows_on(id, monitor).len();
+            let win_list = st.windows_on(id, monitor);
+            let windows = win_list.len();
             let open = windows > 0;
             let game = id.starts_with("steam:");
             let mut v = vec![];
@@ -48,6 +80,9 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 v.push(i(g::SHIELD, tr("Run as administrator"), Act::Admin(id.clone())));
             }
             v.extend(search::place(st, id).map(|(glyph, label, act)| i(glyph, label, act)));
+            if let Some(first_win) = win_list.first() {
+                v.push(i(g::WINDOW, tr("Window actions"), Act::Open(What::Menu(Menu::Window(first_win.hwnd)))));
+            }
             if windows > 1 {
                 // The way to them without a mouse to hover with.
                 v.push(i(g::APPS, tr("All windows"), Act::Windows(id.clone())));
@@ -92,6 +127,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 v = vec![i(g::DOWNLOAD, tr("Update goat"), Act::Open(What::Update)), None];
             }
             v.extend([
+                i(g::APPS, tr("Mission control"), Act::MissionControl),
                 i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))),
                 i(g::APPS, tr("What is on the bar"), Act::Open(What::Settings(Page::Bar))),
                 None,
@@ -156,6 +192,48 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             v.push(bad(g::DELETE, tr("Delete"), Act::StashDelete(*id)));
             v
         }
+        Menu::Window(hwnd) => {
+            let h = *hwnd;
+            let current_mon = st.wins.iter().find(|w| w.hwnd == h).map(|w| w.monitor);
+            let topmost = goat_platform::wins::is_topmost(h);
+            let mut v = vec![
+                i(g::DOWN, tr("Minimize"), Act::MinimizeWindow(h)),
+                i(g::UP, tr("Maximize"), Act::MaximizeWindow(h)),
+                None,
+                i(g::LEFT, tr("Snap left"), Act::SnapWindow(h, SnapPreset::HalfLeft)),
+                i(g::RIGHT, tr("Snap right"), Act::SnapWindow(h, SnapPreset::HalfRight)),
+                i(g::WINDOW, tr("Center window"), Act::SnapWindow(h, SnapPreset::Center)),
+                i(g::APPS, tr("Snap layouts…"), Act::Open(What::Menu(Menu::Snap(h)))),
+            ];
+            if st.snap_undo.peek(h).is_some() {
+                v.push(i(g::BACK, tr("Undo snap"), Act::UndoSnap(h)));
+            }
+            v.push(None);
+            v.push(i(if topmost { g::CHECK } else { g::PIN }, tr("Always on top"), Act::ToggleTopmost(h)));
+            for (idx, m) in st.monitors.iter().enumerate() {
+                if Some(m.id) == current_mon {
+                    continue;
+                }
+                let display = format!("{} {}", tr("Display"), idx + 1);
+                let label = tr("Move to {}").replace("{}", &display);
+                v.push(i(g::SCREEN, &label, Act::MoveToMonitor(h, m.id)));
+            }
+            v.push(None);
+            v.push(i(g::CLOSE, tr("Close"), Act::CloseWindow(h)));
+            v
+        }
+        Menu::Snap(hwnd) => {
+            let h = *hwnd;
+            let mut v: Vec<Option<Item>> = SnapPreset::ALL
+                .into_iter()
+                .map(|preset| i(snap_preset_glyph(preset), snap_preset_label(preset), Act::SnapWindow(h, preset)))
+                .collect();
+            if st.snap_undo.peek(h).is_some() {
+                v.push(None);
+                v.push(i(g::BACK, tr("Undo snap"), Act::UndoSnap(h)));
+            }
+            v
+        }
     }
 }
 
@@ -189,5 +267,57 @@ pub fn draw(ui: &mut Ui, m: &Menu) {
         }
         q.cut_left(12.0);
         ui.text(&i.label, q, 13.0, 400, col);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> State {
+        let look = goat_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.monitors = vec![
+            goat_platform::util::Monitor { id: 1, name: "M1".into(), x: 0, y: 0, w: 1920, h: 1080, scale: 1.0, primary: true },
+            goat_platform::util::Monitor { id: 2, name: "M2".into(), x: 1920, y: 0, w: 1920, h: 1080, scale: 1.0, primary: false },
+        ];
+        st.wins.push(goat_platform::wins::Win { hwnd: 42, title: "Editor".into(), aumid: "Code".into(), exe: String::new(), pid: 100, minimized: false, monitor: 1 });
+        st.owner.insert(42, "Code".into());
+        st
+    }
+
+    #[test]
+    fn window_palette_includes_actions_other_monitors_and_undo_when_present() {
+        let mut st = state();
+        let rows = items(&st, 1, &Menu::Window(42));
+        let acts: Vec<_> = rows.iter().flatten().map(|it| &it.act).collect();
+        assert!(acts.iter().any(|a| matches!(a, Act::MinimizeWindow(42))));
+        assert!(acts.iter().any(|a| matches!(a, Act::MaximizeWindow(42))));
+        assert!(acts.iter().any(|a| matches!(a, Act::SnapWindow(42, SnapPreset::HalfLeft))));
+        assert!(acts.iter().any(|a| matches!(a, Act::SnapWindow(42, SnapPreset::HalfRight))));
+        assert!(acts.iter().any(|a| matches!(a, Act::Open(What::Menu(Menu::Snap(42))))));
+        assert!(acts.iter().any(|a| matches!(a, Act::ToggleTopmost(42))));
+        assert!(acts.iter().any(|a| matches!(a, Act::MoveToMonitor(42, 2))));
+        assert!(!acts.iter().any(|a| matches!(a, Act::MoveToMonitor(42, 1))), "must not offer current monitor");
+        assert!(acts.iter().any(|a| matches!(a, Act::CloseWindow(42))));
+        assert!(!acts.iter().any(|a| matches!(a, Act::UndoSnap(42))));
+
+        st.snap_undo.push(42, 100, 1, rect(0.0, 0.0, 800.0, 600.0), rect(0.0, 0.0, 960.0, 1040.0));
+        let with_undo = items(&st, 1, &Menu::Window(42));
+        assert!(with_undo.iter().flatten().any(|it| matches!(it.act, Act::UndoSnap(42))));
+    }
+
+    #[test]
+    fn snap_menu_lists_all_presets_and_app_and_bar_menus_expose_entries() {
+        let st = state();
+        let snap_rows = items(&st, 1, &Menu::Snap(42));
+        let presets: Vec<_> = snap_rows.iter().flatten().filter_map(|it| match it.act { Act::SnapWindow(42, p) => Some(p), _ => None }).collect();
+        assert_eq!(presets, SnapPreset::ALL);
+
+        let app_rows = items(&st, 1, &Menu::App("Code".into()));
+        assert!(app_rows.iter().flatten().any(|it| matches!(it.act, Act::Open(What::Menu(Menu::Window(42))))));
+
+        let bar_rows = items(&st, 1, &Menu::Bar);
+        assert!(bar_rows.iter().flatten().any(|it| matches!(it.act, Act::MissionControl)));
     }
 }

@@ -1,6 +1,7 @@
 //! Settings. One TOML file; anything missing or wrong falls back to its default.
 use crate::color::Color;
 use crate::feeds::Town;
+use crate::layout::{CornerAction, CornerBinding, CornerPolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -57,6 +58,75 @@ choice!(Clock { Auto, H24, H12 });
 choice!(Units { Celsius, Fahrenheit });
 choice!(Size { Normal, Small, Large, Larger });
 choice!(Engine { Google, DuckDuckGo, Bing, Brave });
+choice!(CornerActionCfg { Off, ShowDesktop, Launcher, Controls, MissionControl });
+
+impl CornerActionCfg {
+    pub const fn to_action(self) -> CornerAction {
+        match self {
+            Self::Off => CornerAction::Off,
+            Self::ShowDesktop => CornerAction::ShowDesktop,
+            Self::Launcher => CornerAction::Launcher,
+            Self::Controls => CornerAction::Controls,
+            Self::MissionControl => CornerAction::MissionControl,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CornerBindingCfg {
+    pub click: CornerActionCfg,
+    pub hover: CornerActionCfg,
+}
+
+impl CornerBindingCfg {
+    pub const fn to_binding(self) -> CornerBinding {
+        CornerBinding { click: self.click.to_action(), hover: self.hover.to_action() }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CornersCfg {
+    pub top_left: CornerBindingCfg,
+    pub top_right: CornerBindingCfg,
+    pub bottom_left: CornerBindingCfg,
+    pub bottom_right: CornerBindingCfg,
+    pub hover_enabled: bool,
+    pub dwell_ms: u64,
+    pub cooldown_ms: u64,
+    pub hit_size_dip: u32,
+}
+
+impl Default for CornersCfg {
+    fn default() -> Self {
+        Self {
+            top_left: CornerBindingCfg { click: CornerActionCfg::Off, hover: CornerActionCfg::Off },
+            top_right: CornerBindingCfg { click: CornerActionCfg::Off, hover: CornerActionCfg::Off },
+            bottom_left: CornerBindingCfg { click: CornerActionCfg::Off, hover: CornerActionCfg::Off },
+            bottom_right: CornerBindingCfg { click: CornerActionCfg::ShowDesktop, hover: CornerActionCfg::Off },
+            hover_enabled: false,
+            dwell_ms: 450,
+            cooldown_ms: 800,
+            hit_size_dip: 8,
+        }
+    }
+}
+
+impl CornersCfg {
+    pub fn to_policy(&self) -> CornerPolicy {
+        CornerPolicy {
+            top_left: self.top_left.to_binding(),
+            top_right: self.top_right.to_binding(),
+            bottom_left: self.bottom_left.to_binding(),
+            bottom_right: self.bottom_right.to_binding(),
+            hover_enabled: self.hover_enabled,
+            dwell_ms: self.dwell_ms.clamp(0, 3000),
+            cooldown_ms: self.cooldown_ms.clamp(0, 5000),
+            hit_size_dip: self.hit_size_dip.clamp(2, 32),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -276,6 +346,8 @@ pub struct Config {
     pub feeds: Feeds,
     pub ai: Ai,
     pub performance: PerformanceCfg,
+    #[serde(default)]
+    pub corners: CornersCfg,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -571,6 +643,7 @@ impl Config {
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
             performance: section(&t, "performance"),
+            corners: section(&t, "corners"),
         };
         c.repair();
         c
@@ -598,6 +671,9 @@ impl Config {
         }
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
+        self.corners.dwell_ms = self.corners.dwell_ms.clamp(0, 3000);
+        self.corners.cooldown_ms = self.corners.cooldown_ms.clamp(0, 5000);
+        self.corners.hit_size_dip = self.corners.hit_size_dip.clamp(2, 32);
     }
     pub fn load(path: &Path) -> Config {
         let Some(t) = crate::store::read(path) else { return Config::default() };
@@ -753,5 +829,49 @@ mod tests {
         assert!(perf.thumbnail_cache_cap > bal.thumbnail_cache_cap);
         assert!(eco.thumbnail_cache_cap < bal.thumbnail_cache_cap);
         assert!(gaming.thumbnail_cache_cap <= eco.thumbnail_cache_cap);
+    }
+
+    #[test]
+    fn corners_cfg_round_trips_clamps_and_keeps_legacy_defaults() {
+        // Legacy TOML without [corners] preserves CornersCfg::default() and all opt-out defaults.
+        let legacy = Config::parse("[general]\nname = \"Ada\"\n");
+        assert_eq!(legacy.corners, CornersCfg::default());
+        assert_eq!(legacy.corners.to_policy(), CornerPolicy::default());
+        assert!(!legacy.general.replace_taskbar);
+        assert!(!legacy.general.alt_tab);
+        assert!(!legacy.ai.t3 && !legacy.ai.claude && !legacy.ai.codex);
+
+        let mut c = Config::default();
+        c.corners.top_left = CornerBindingCfg { click: CornerActionCfg::Launcher, hover: CornerActionCfg::MissionControl };
+        c.corners.top_right = CornerBindingCfg { click: CornerActionCfg::Controls, hover: CornerActionCfg::Off };
+        c.corners.bottom_left = CornerBindingCfg { click: CornerActionCfg::Off, hover: CornerActionCfg::ShowDesktop };
+        c.corners.hover_enabled = true;
+        c.corners.dwell_ms = 600;
+        c.corners.cooldown_ms = 1200;
+        c.corners.hit_size_dip = 12;
+
+        let serialized = toml::to_string_pretty(&c).unwrap();
+        assert!(serialized.contains("click = \"launcher\""));
+        assert!(serialized.contains("hover = \"mission-control\""));
+        assert!(serialized.contains("click = \"show-desktop\""));
+        let round = Config::parse(&serialized);
+        assert_eq!(round.corners, c.corners);
+        assert_eq!(round.corners.to_policy().top_left.hover, CornerAction::MissionControl);
+
+        // Out-of-range timing and hit size values are clamped during repair(),
+        // and one invalid field/subtable only drops that entry.
+        let clamped = Config::parse(
+            "[corners]\ndwell_ms = 99999\ncooldown_ms = 12345\nhit_size_dip = 1\nhover_enabled = \"bad\"\n[corners.top_left]\nclick = \"launcher\"\nhover = \"controls\"\n[corners.top_right]\nclick = \"unknown-action\"\n",
+        );
+        assert_eq!(clamped.corners.dwell_ms, 3000);
+        assert_eq!(clamped.corners.cooldown_ms, 5000);
+        assert_eq!(clamped.corners.hit_size_dip, 2);
+        assert!(!clamped.corners.hover_enabled);
+        assert_eq!(clamped.corners.top_left.click, CornerActionCfg::Launcher);
+        assert_eq!(clamped.corners.top_left.hover, CornerActionCfg::Controls);
+        assert_eq!(clamped.corners.top_right, CornerBindingCfg::default());
+
+        let clamped_high = Config::parse("[corners]\nhit_size_dip = 256\n");
+        assert_eq!(clamped_high.corners.hit_size_dip, 32);
     }
 }

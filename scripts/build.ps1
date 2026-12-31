@@ -38,7 +38,7 @@ foreach ($d in @($outDir, $logDir, $stagingDir)) {
 
 if ($Mode -eq 'VerifyOnly') {
     & (Join-Path $PSScriptRoot 'verify.ps1') -ExePath $outExe -ManifestPath $manifest
-    exit $LASTEXITCODE
+    return
 }
 
 $startedUtc = (Get-Date).ToUniversalTime().ToString('o')

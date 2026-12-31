@@ -9,8 +9,8 @@ use goat_core::edit::TextBox;
 use goat_core::i18n::tr;
 use goat_core::removal::Remove;
 use goat_core::stash::StashKind;
-use goat_core::store::{OwnEvent, Todo};
-use goat_core::{quickadd, Rect};
+use goat_core::store::{self, OwnEvent, Todo};
+use goat_core::{quickadd, rect, Rect};
 use goat_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT;
@@ -28,8 +28,23 @@ pub struct At {
 impl App {
     pub fn show_desktop(&mut self) {
         self.close(false);
-        if !taskbar::toggle_desktop() {
+        if let Some(gen) = self.st.show_desktop_journal.active_generation() {
+            let targets = self.st.show_desktop_journal.take_restore_targets(gen, |e| wins::is_window_alive(e.hwnd));
+            if !targets.is_empty() && wins::restore_show_desktop_targets(&targets) > 0 {
+                self.after(Tick::Windows, 120);
+                return;
+            }
+        }
+        let targets = wins::collect_show_desktop_targets();
+        if targets.is_empty() {
+            return;
+        }
+        let minimized = wins::minimize_show_desktop_targets(&targets);
+        if minimized.is_empty() {
             self.say(tr("Show desktop"), tr("That did not work"));
+        } else {
+            self.st.show_desktop_journal.record_minimized(minimized);
+            self.after(Tick::Windows, 120);
         }
     }
     pub fn act(&mut self, a: Act, at: At) {
@@ -151,6 +166,91 @@ impl App {
                     self.say(tr("Windows did not allow it"), "");
                 }
             }
+            Act::MissionControl => self.open_mission_control(at.monitor),
+            Act::WindowPalette(h) => {
+                let monitor = if at.monitor != 0 { at.monitor } else { self.here() };
+                let (x, y) = if at.from.w > 0.0 && at.x == 0.0 && at.y == 0.0 {
+                    (at.from.cx(), at.from.y)
+                } else {
+                    (at.x, at.y)
+                };
+                self.open_menu(What::Menu(Menu::Window(h)), monitor, x, y);
+            }
+            Act::SnapWindow(h, preset) => {
+                if self.snap_window_to_preset(h, preset, at.monitor) {
+                    if self.panel() == Some(&What::Start) {
+                        self.close(false);
+                    }
+                    self.windows();
+                    self.dirty |= topic::APPS | topic::VIEW;
+                } else {
+                    self.st.diag_refusal_count += 1;
+                    self.say(tr("Windows did not allow it"), "");
+                }
+            }
+            Act::UndoSnap(h) => {
+                let pid = self.window_pid(h);
+                let undone = (|| -> Option<()> {
+                    if !wins::eligible_to_snap(h) {
+                        return None;
+                    }
+                    let current_seen = wins::window_seen_rect(h)?;
+                    let ident = util::process_identity(pid)?;
+                    let pre_rect = self.st.snap_undo.pop_undo_if_unmodified_for(h, ident.pid, ident.create_time, current_seen)?;
+                    wins::restore_window_rect(h, pre_rect).then_some(())
+                })();
+                if undone.is_some() {
+                    self.windows();
+                    self.dirty |= topic::APPS | topic::VIEW;
+                } else {
+                    self.st.diag_refusal_count += 1;
+                    self.say(tr("Windows did not allow it"), "");
+                }
+            }
+            Act::MoveToMonitor(h, mon_id) => {
+                let pid = self.window_pid(h);
+                let allowed = can_move_window_to_monitor(h, pid);
+                let mon = self.screens.iter().map(|s| &s.m).chain(self.st.monitors.iter()).find(|m| m.id == mon_id).cloned();
+                let moved = allowed && mon.and_then(|m| wins::landing(h, m.x + m.w / 2, m.y + m.h / 2)).is_some_and(|l| wins::move_to(h, &l));
+                if moved {
+                    self.windows();
+                    self.dirty |= topic::APPS | topic::VIEW;
+                } else {
+                    self.st.diag_refusal_count += 1;
+                    self.say(tr("Windows did not allow it"), "");
+                }
+            }
+            Act::ToggleTopmost(h) => {
+                if wins::set_topmost(h, !wins::is_topmost(h)) {
+                    self.dirty |= topic::VIEW;
+                } else {
+                    self.st.diag_refusal_count += 1;
+                    self.say(tr("Windows did not allow it"), "");
+                }
+            }
+            Act::MinimizeWindow(h) => {
+                let pid = self.window_pid(h);
+                if wins::is_window_alive(h) && wins::ProcessActionPolicy::allows_pid(pid) {
+                    wins::minimize(h);
+                    self.after(Tick::Windows, 120);
+                    self.dirty |= topic::APPS | topic::VIEW;
+                } else {
+                    self.st.diag_refusal_count += 1;
+                    self.say(tr("Windows did not allow it"), "");
+                }
+            }
+            Act::MaximizeWindow(h) => {
+                if wins::eligible_to_snap(h) {
+                    wins::resize(h, true);
+                    self.after(Tick::Windows, 120);
+                    self.dirty |= topic::APPS | topic::VIEW;
+                } else {
+                    self.st.diag_refusal_count += 1;
+                    self.say(tr("Windows did not allow it"), "");
+                }
+            }
+            Act::ApplyProfile(id) => self.apply_workspace_profile(id, at.monitor),
+            Act::SaveProfile(id) => self.save_workspace_profile(id),
 
             Act::Media(c) => {
                 if c == media::Cmd::Toggle {
@@ -492,6 +592,157 @@ impl App {
     fn windows_of(&self, id: &str, monitor: isize) -> Vec<isize> {
         self.st.windows_on(id, monitor).iter().map(|w| w.hwnd).collect()
     }
+    fn window_pid(&self, h: isize) -> u32 {
+        self.st.wins.iter().find(|w| w.hwnd == h).map(|w| w.pid).filter(|&p| p != 0).unwrap_or_else(|| wins::pid(util::hwnd(h)))
+    }
+    pub fn snap_window_to_preset(&mut self, h: isize, preset: goat_core::layout::SnapPreset, fallback_mon: isize) -> bool {
+        if !wins::eligible_to_snap(h) {
+            return false;
+        }
+        let mon_id = self
+            .st
+            .wins
+            .iter()
+            .find(|w| w.hwnd == h)
+            .map(|w| w.monitor)
+            .filter(|&m| m != 0)
+            .unwrap_or_else(|| if fallback_mon != 0 { fallback_mon } else { self.here() });
+        let mon = self
+            .screens
+            .iter()
+            .map(|s| &s.m)
+            .chain(self.st.monitors.iter())
+            .find(|m| m.id == mon_id)
+            .or_else(|| self.screens.first().map(|s| &s.m))
+            .or_else(|| self.st.monitors.first())
+            .cloned();
+        let monitor_scale = mon.as_ref().map_or(1.0, |m| m.scale);
+        let work_area = taskbar::work_area(mon_id)
+            .map(|(l, t, r, b)| rect(l as f32, t as f32, (r - l) as f32, (b - t) as f32))
+            .or_else(|| mon.as_ref().map(|m| rect(m.x as f32, m.y as f32, m.w as f32, m.h as f32)));
+        let Some(work_area) = work_area else {
+            return false;
+        };
+        let target_seen = goat_core::layout::snap_rect(work_area, goat_core::layout::SnapGridSpec::new(preset, 8.0, monitor_scale));
+        let Some((pre_seen, applied_seen)) = wins::snap_window(h, target_seen) else {
+            return false;
+        };
+        let pid = self.window_pid(h);
+        if let Some(ident) = util::process_identity(pid) {
+            self.st.snap_undo.push(h, ident.pid, ident.create_time, pre_seen, applied_seen);
+        }
+        true
+    }
+    fn resolve_profile_app_id(&self, app_id: &str) -> String {
+        if self.st.app(app_id).is_some() {
+            return app_id.to_string();
+        }
+        if let Some(app) = self.st.apps.iter().find(|a| profile_app_matches(app_id, &a.target) || profile_app_matches(app_id, &a.id)) {
+            return app.id.clone();
+        }
+        app_id.to_string()
+    }
+    fn apply_workspace_profile(&mut self, id: String, monitor: isize) {
+        self.windows();
+        let mut running_app_ids = Vec::new();
+        for w in &self.st.wins {
+            if let Some(o) = self.st.owner.get(&w.hwnd).filter(|s| !s.is_empty()) {
+                running_app_ids.push(o.clone());
+            }
+            if !w.aumid.is_empty() {
+                running_app_ids.push(w.aumid.clone());
+            }
+            if !w.exe.is_empty() {
+                running_app_ids.push(w.exe.clone());
+            }
+        }
+        let Some(plan) = self.st.profiles.restore_plan(&id, &running_app_ids) else {
+            return;
+        };
+        if plan.theme.is_some() || plan.performance.is_some() || plan.focus_minutes.is_some() {
+            let (theme, perf, focus) = (plan.theme, plan.performance, plan.focus_minutes);
+            self.set(move |c| {
+                if let Some(t) = theme {
+                    c.look.theme = t;
+                }
+                if let Some(p) = perf {
+                    c.performance.profile = p;
+                }
+                if let Some(m) = focus {
+                    c.home.focus_minutes = m;
+                }
+            });
+        }
+        for app_id in plan.apps_to_launch {
+            if store::valid_profile_app_id(&app_id) {
+                let target = self.resolve_profile_app_id(&app_id);
+                self.launch(target, false);
+            }
+        }
+        if self.panel() == Some(&What::Start) {
+            self.close(false);
+        }
+        for slot in &plan.snap_slots {
+            if let Some(preset) = slot.parsed_preset() {
+                let matching: Vec<isize> = self
+                    .st
+                    .wins
+                    .iter()
+                    .filter(|w| {
+                        let owner = self.st.owner.get(&w.hwnd).map(String::as_str).unwrap_or("");
+                        profile_app_matches(&slot.app_id, owner)
+                            || profile_app_matches(&slot.app_id, &w.aumid)
+                            || profile_app_matches(&slot.app_id, &w.exe)
+                    })
+                    .map(|w| w.hwnd)
+                    .collect();
+                for hwnd in matching {
+                    let _ = self.snap_window_to_preset(hwnd, preset, monitor);
+                }
+            }
+        }
+        self.st.profiles.active = Some(id);
+        let _ = self.st.profiles.save_to(&util::data_dir());
+        self.dirty |= topic::VIEW | topic::APPS;
+    }
+    fn save_workspace_profile(&mut self, id: String) {
+        self.windows();
+        let mut apps: Vec<String> = Vec::new();
+        for w in &self.st.wins {
+            let candidate = self
+                .st
+                .owner
+                .get(&w.hwnd)
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| w.exe.clone());
+            if store::valid_profile_app_id(&candidate) && !apps.iter().any(|a| a.eq_ignore_ascii_case(&candidate)) {
+                apps.push(candidate);
+            }
+        }
+        let profile = if let Some(existing) = self.st.profiles.get(&id).cloned() {
+            store::WorkspaceProfile { apps, ..existing }
+        } else {
+            store::WorkspaceProfile {
+                id: id.clone(),
+                name: id.clone(),
+                apps,
+                snap_slots: Vec::new(),
+                theme: Some(self.st.cfg.look.theme),
+                performance: Some(self.st.cfg.performance.profile),
+                focus_minutes: Some(self.st.cfg.home.focus_minutes),
+            }
+        };
+        if self.st.profiles.upsert(profile).is_ok() {
+            self.st.profiles.active = Some(id);
+            if self.st.profiles.save_to(&util::data_dir()).is_err() {
+                self.say(tr("That did not work"), "");
+            }
+            self.dirty |= topic::VIEW;
+        } else {
+            self.say(tr("That did not work"), "");
+        }
+    }
     /// A click on an app: start it, bring it forward, put it away, or go to its next window.
     fn app(&mut self, id: &str, monitor: isize) {
         let w = self.windows_of(id, monitor);
@@ -713,6 +964,29 @@ impl App {
     }
 }
 
+fn profile_app_matches(slot_id: &str, candidate: &str) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    if slot_id.eq_ignore_ascii_case(candidate) {
+        return true;
+    }
+    let s_low = slot_id.to_ascii_lowercase();
+    let c_low = candidate.to_ascii_lowercase();
+    if s_low.ends_with(".exe") && c_low.ends_with(".exe") {
+        let s_file = s_low.rsplit(['\\', '/']).next().unwrap_or(&s_low);
+        let c_file = c_low.rsplit(['\\', '/']).next().unwrap_or(&c_low);
+        let s_bare = !s_low.contains(['\\', '/']);
+        let c_bare = !c_low.contains(['\\', '/']);
+        return (s_bare || c_bare) && s_file == c_file;
+    }
+    false
+}
+
+fn can_move_window_to_monitor(h: isize, pid: u32) -> bool {
+    wins::is_window_alive(h) && !wins::shell_overlay(h) && wins::ProcessActionPolicy::allows_pid(pid)
+}
+
 fn end_process_safely(pid: u32) -> bool {
     let Some(identity) = util::process_identity(pid) else {
         return false;
@@ -766,5 +1040,13 @@ mod tests {
         ] {
             assert!(!is_allowed_settings_uri(bad), "{bad:?} must be rejected");
         }
+    }
+
+    #[test]
+    fn move_to_monitor_gate_rejects_invalid_and_disallowed_targets() {
+        assert!(!can_move_window_to_monitor(0, 0));
+        assert!(!can_move_window_to_monitor(0, std::process::id()));
+        assert!(!can_move_window_to_monitor(1, 0));
+        assert!(!can_move_window_to_monitor(1, 4));
     }
 }

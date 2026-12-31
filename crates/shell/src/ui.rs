@@ -213,7 +213,6 @@ impl<'a, 'p> Ui<'a, 'p> {
         let tokens = DesignTokens::for_look_with_system(&st.cfg.look, st.pal.dark, Some(st.accent), false, !st.look.animations, p.scale);
         Ui { p, st, c: st.pal, tokens, out: Out::default(), ctx }
     }
-    #[allow(dead_code)] // Consumed by M4-B views
     pub fn with_tokens(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx, tokens: DesignTokens) -> Self {
         Ui { p, st, c: tokens.palette, tokens, out: Out::default(), ctx }
     }
@@ -259,13 +258,13 @@ impl<'a, 'p> Ui<'a, 'p> {
         });
         self.out.spots.last_mut().unwrap()
     }
-    #[allow(dead_code)] // Consumed by M4-B views
+    #[cfg(test)]
     pub fn focus_ring(&self, r: Rect, radius: f32) {
         let fm = self.tokens.focus_ring;
         let ring = r.inset(-fm.offset, -fm.offset);
         self.p.stroke(ring, radius + fm.radius_pad, fm.width, self.tokens.border_focus);
     }
-    #[allow(dead_code)] // Consumed by M4-B views
+    #[cfg(test)]
     pub fn disabled_button(&mut self, r: Rect, glyph: Option<char>, label: &str, reason: Option<&str>) -> &mut Spot {
         let q = (r.h / 2.0).min(self.tokens.radius_md);
         self.p.fill(r, q, self.tokens.surface_base);
@@ -289,7 +288,7 @@ impl<'a, 'p> Ui<'a, 'p> {
         s.tip = reason.map(str::to_string);
         s
     }
-    #[allow(dead_code)] // Consumed by M4-B views
+    #[cfg(test)]
     pub fn error_banner(&self, r: Rect, message: &str) {
         let radius = self.tokens.radius_md.min(r.h / 2.0);
         self.p.fill(r, radius, self.tokens.bad.alpha(if self.tokens.high_contrast { 0.25 } else { 0.14 }));
@@ -299,7 +298,6 @@ impl<'a, 'p> Ui<'a, 'p> {
         a.cut_left(self.tokens.space_sm);
         self.text(message, a, self.tokens.font_sm, 600, self.tokens.text_primary);
     }
-    #[allow(dead_code)] // Consumed by M4-B views
     pub fn capability_badge(&mut self, r: Rect, status: CapabilityStatus, label: &str, fallback_act: Option<Act>) -> &mut Spot {
         let (tone, state_label, interactive) = match status {
             CapabilityStatus::Supported => (self.tokens.good, None, false),
@@ -326,7 +324,6 @@ impl<'a, 'p> Ui<'a, 'p> {
         }
         s
     }
-    #[allow(dead_code)] // Consumed by M4-B views
     pub fn diagnostic_row(&mut self, r: Rect, name: &str, value: &str, ok: Option<bool>) -> &mut Spot {
         self.p.fill(r, self.tokens.radius_md, self.tokens.surface_base);
         self.p.stroke(r, self.tokens.radius_md, self.tokens.border_width, self.tokens.border);
@@ -537,7 +534,7 @@ pub fn bytes(n: u64) -> String {
 }
 
 /// Keyboard navigation key events handled by [`FocusRing`].
-#[allow(dead_code)] // Consumed by M4-B views
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FocusKey {
     Tab,
@@ -548,7 +545,7 @@ pub enum FocusKey {
 }
 
 /// Result of handling a focus key event.
-#[allow(dead_code)] // Consumed by M4-B views
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FocusNav {
     Focus(usize),
@@ -558,7 +555,7 @@ pub enum FocusNav {
 }
 
 /// Computes the next index in a wrap-around focus loop for `count` items.
-#[allow(dead_code)] // Consumed by M4-B views
+#[cfg(test)]
 pub fn next_focus(current: Option<usize>, count: usize, backward: bool) -> Option<usize> {
     if count == 0 {
         return None;
@@ -577,7 +574,7 @@ pub fn next_focus(current: Option<usize>, count: usize, backward: bool) -> Optio
 }
 
 /// Computes the next focusable enabled index with Tab/Shift+Tab wrap-around.
-#[allow(dead_code)] // Consumed by M4-B views
+#[cfg(test)]
 pub fn next_enabled_focus(current: Option<usize>, enabled: &[bool], backward: bool) -> Option<usize> {
     let count = enabled.len();
     if count == 0 || !enabled.iter().any(|&e| e) {
@@ -595,14 +592,14 @@ pub fn next_enabled_focus(current: Option<usize>, enabled: &[bool], backward: bo
 }
 
 /// Stateful keyboard focus loop over a page's controls (Tab/Shift+Tab wrap-around, Escape close, Enter/Space activate).
-#[allow(dead_code)] // Consumed by M4-B views
+#[cfg(test)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FocusRing {
     pub focused: Option<usize>,
     pub enabled: Vec<bool>,
 }
 
-#[allow(dead_code)] // Consumed by M4-B views
+#[cfg(test)]
 impl FocusRing {
     pub fn new(count: usize) -> Self {
         Self { focused: None, enabled: vec![true; count] }
@@ -641,6 +638,44 @@ impl FocusRing {
 }
 
 #[cfg(test)]
+pub(crate) fn with_test_gfx<R: Send + 'static>(f: impl FnOnce(&Rc<goat_compose::Gfx>) -> R + Send + 'static) -> R {
+    use std::sync::{mpsc, OnceLock};
+    type Job = Box<dyn FnOnce(&Rc<goat_compose::Gfx>) + Send + 'static>;
+    static TX: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        std::thread::spawn(move || {
+            use windows::Win32::System::WinRT::*;
+            unsafe {
+                RoInitialize(RO_INIT_SINGLETHREADED).expect("initialize WinRT for graphics tests");
+            }
+            let queue = DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            };
+            let _queue = unsafe { CreateDispatcherQueueController(queue) }.expect("create test dispatcher");
+            let gfx = goat_compose::Gfx::new().expect("test Gfx::new");
+            while let Ok(job) = rx.recv() {
+                job(&gfx);
+            }
+        });
+        tx
+    });
+    let (res_tx, res_rx) = mpsc::sync_channel(1);
+    tx.send(Box::new(move |gfx| {
+        // Re-raise assertions on the calling test without losing the shared graphics thread.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(gfx)));
+        let _ = res_tx.send(result);
+    }))
+    .expect("test Gfx worker alive");
+    match res_rx.recv().expect("test Gfx result") {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use goat_core::edit::TextBox;
@@ -669,8 +704,37 @@ mod tests {
         assert_eq!(ring.handle_key(FocusKey::Escape), FocusNav::Close);
         assert_eq!(ring.focused, None);
 
+        let mut new_ring = FocusRing::new(2);
+        assert_eq!(new_ring.step(false), Some(0));
+        new_ring.clear();
+        assert_eq!(new_ring.focused, None);
+
         let mut all_disabled = FocusRing { focused: None, enabled: vec![false, false] };
         assert_eq!(all_disabled.handle_key(FocusKey::Tab), FocusNav::None);
+    }
+
+    #[test]
+    fn disabled_button_error_banner_and_focus_ring_render_cleanly() {
+        let (len, enabled, state_text, ring_enabled) = with_test_gfx(|gfx| {
+            let look = goat_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+            let st = State::new(Default::default(), look);
+            let ctx = Ctx { apps: 0, monitor: 1, w: 400.0, h: 200.0 };
+            let mut spots = vec![];
+            gfx.offscreen(400, 200, 1.0, |p| {
+                let mut ui = Ui::with_tokens(p, &st, ctx, st.design_tokens(1.0));
+                ui.disabled_button(rect(10.0, 10.0, 120.0, 32.0), Some(g::POWER), "Locked", Some("Requires elevation"));
+                ui.focus_ring(rect(10.0, 10.0, 120.0, 32.0), 8.0);
+                ui.error_banner(rect(10.0, 56.0, 260.0, 34.0), "Something went wrong");
+                spots = ui.out.spots;
+            })
+            .unwrap();
+            let ring = FocusRing::from_spots(&spots);
+            (spots.len(), spots[0].enabled, spots[0].state_text.clone(), ring.enabled)
+        });
+        assert_eq!(len, 1);
+        assert!(!enabled);
+        assert_eq!(state_text.as_deref(), Some("Requires elevation"));
+        assert_eq!(ring_enabled, vec![false]);
     }
 
     #[test]
