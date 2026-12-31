@@ -120,7 +120,7 @@ jobs:
 
           New-Item -ItemType Directory -Path .\signed-bundle -Force | Out-Null
           Copy-Item -Path $signedExe.FullName -Destination .\signed-bundle\goat.exe -Force
-          Copy-Item -Path .\LICENSE, .\CHANGELOG.md, .\CODE_SIGNING_POLICY.md -Destination .\signed-bundle\ -Force
+          Copy-Item -Path .\LICENSE, .\CHANGELOG.md, .\CODE_SIGNING.md -Destination .\signed-bundle\ -Force
 
           $h = (Get-FileHash .\signed-bundle\goat.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$h  goat.exe" | Out-File -FilePath .\signed-bundle\SHA256SUMS.txt -Encoding ascii
@@ -136,7 +136,7 @@ jobs:
             signed-bundle/SHA256SUMS.txt
             signed-bundle/LICENSE
             signed-bundle/CHANGELOG.md
-            signed-bundle/CODE_SIGNING_POLICY.md
+            signed-bundle/CODE_SIGNING.md
 
   publish-draft-release:
     needs: build-and-sign
@@ -161,7 +161,7 @@ jobs:
           gh release create "$env:INPUT_TAG" `
             .\release-assets\goat.exe `
             .\release-assets\SHA256SUMS.txt `
-            .\release-assets\CODE_SIGNING_POLICY.md `
+            .\release-assets\CODE_SIGNING.md `
             --draft `
             --title "goat $env:INPUT_TAG" `
             --generate-notes
