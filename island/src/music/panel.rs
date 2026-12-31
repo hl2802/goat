@@ -148,7 +148,7 @@ fn frame_interval(moving: bool, press_age_ms: Option<u64>) -> Option<u32> {
 
 /// The pressed button's glow strength, 1 at the press down to nothing.
 fn press_glow(age_ms: u64) -> Option<f32> {
-    (age_ms < PRESS_MS).then(|| 1.0 - age_ms as f32 / PRESS_MS as f32)
+    (age_ms < PRESS_MS).then_some(1.0 - age_ms as f32 / PRESS_MS as f32)
 }
 
 /// Where the travelling wave is at `now_ms`, in radians.
