@@ -41,6 +41,8 @@ pub enum Grab {
     Island(Island),
     /// A window hanging on the pointer by its picture.
     Window,
+    /// Dragging the Settings sheet by `(dx, dy)` offset from its top-left corner.
+    Sheet(f32, f32),
 }
 
 /// Pointer travel that turns a click into a drag.
@@ -180,6 +182,10 @@ impl App {
                 self.drag_island(n, i, x);
             }
             Grab::Window => {}
+            Grab::Sheet(dx, dy) => {
+                self.st.settings_pos = Some((x - *dx, y - *dy));
+                self.dirty |= topic::VIEW;
+            }
         }
     }
 
@@ -358,8 +364,19 @@ impl App {
         }
         let Some((slot, place)) = hit else { return };
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
-            // On an empty part of the bar the right button still means the bar's menu.
-            if self.is_island(n, slot) && button == Button::Right {
+            // Left-clicking on any non-control area of Settings starts dragging the window.
+            if slot == Slot::Sheet && button == Button::Left && matches!(self.panel(), Some(What::Settings(_))) {
+                if wins::foreground() != h {
+                    self.keep_open(h);
+                }
+                if let Some(s) = self.screens[n].surface(Slot::Sheet) {
+                    let (dx, dy) = (x - s.rect.x, y - s.rect.y);
+                    win::capture(Some(h));
+                    self.grab = Grab::Sheet(dx, dy);
+                    self.st.settings_dragging = true;
+                }
+            } else if self.is_island(n, slot) && button == Button::Right {
+                // On an empty part of the bar the right button still means the bar's menu.
                 self.open_menu(What::Menu(Menu::Bar), self.screens[n].m.id, x, y);
             } else {
                 self.set_field(self.home_field());
@@ -486,6 +503,9 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Grab::Window => self.drop_window(),
+            Grab::Sheet(..) => {
+                self.st.settings_dragging = false;
+            }
             Grab::None => {
                 from_grab_none = true;
             }
@@ -524,6 +544,9 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Grab::Text(..) => {}
+            Grab::Sheet(..) => {
+                self.st.settings_dragging = false;
+            }
         }
     }
 
@@ -619,8 +642,8 @@ impl App {
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].desktop_point(sx, sy);
         let Some((slot, _)) = self.screens[n].hit(&self.st, x, y) else { return };
-        let bar = matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(Island::Pill | Island::Status)));
-        if bar {
+        let target = self.screens[n].surface(slot).map(|s| &s.what);
+        if matches!(target, Some(What::Island(Island::Pill | Island::Status))) {
             // Fine wheels send many small steps.
             self.turned += delta;
             let steps = self.turned / 60;
@@ -630,11 +653,11 @@ impl App {
             }
             return;
         }
-        let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
-            let what = s.what.clone();
-            s.page.scroll(cx, &what, -delta as f32 / 120.0 * NOTCH)
-        });
-        self.hover = None;
+        let settings = matches!(target, Some(What::Settings(_)));
+        let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.scroll(cx, &s.what, -delta as f32 / 120.0 * NOTCH));
+        if !settings {
+            self.hover = None;
+        }
         self.point(n, Some((x, y)));
         self.point_clip();
     }

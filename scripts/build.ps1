@@ -112,27 +112,42 @@ try {
     $deliveryExe = $stagedExe
     $deliveryNote = 'PENDING_LOCKED'
 
-    try {
-        if (Test-Path -LiteralPath $outExe) {
-            $lkgPath = Save-GoatLkg -CurrentExe $outExe -LkgDir $lkgDir -Keep 3
-        }
-        Copy-Item -LiteralPath $stagedExe -Destination $outExe -Force
-        $finalHash = (Get-FileHash -LiteralPath $outExe -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($finalHash -ne $pe.Sha256) {
-            throw "Final out/goat.exe hash mismatch after copy"
-        }
+    $existingHash = if (Test-Path -LiteralPath $outExe) {
+        (Get-FileHash -LiteralPath $outExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    } else {
+        ''
+    }
+
+    if ($existingHash -eq $pe.Sha256) {
         Remove-Item -LiteralPath $stagedExe -Force -ErrorAction SilentlyContinue
-        $outUpdated = $true
+        $outUpdated = $false
         $hashMatch = $true
         $deliveryExe = $outExe
-        $deliveryNote = 'SYNCED'
-    } catch [System.IO.IOException] {
-        Write-Warning "out/goat.exe is locked by a running process. Keeping verified staged candidate at: $stagedExe"
-        Write-Warning "Run '.\out\goat.exe --quit' then copy '$stagedExe' to '.\out\goat.exe'."
-        $outUpdated = $false
-        $hashMatch = $false
-        $deliveryExe = $stagedExe
-        $deliveryNote = 'PENDING_LOCKED'
+        $deliveryNote = 'UNCHANGED'
+        Write-Host "out/goat.exe already matches built SHA-256 ($($pe.Sha256)); keeping existing binary and LKG."
+    } else {
+        try {
+            if (Test-Path -LiteralPath $outExe) {
+                $lkgPath = Save-GoatLkg -CurrentExe $outExe -LkgDir $lkgDir -Keep 1
+            }
+            Copy-Item -LiteralPath $stagedExe -Destination $outExe -Force
+            $finalHash = (Get-FileHash -LiteralPath $outExe -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($finalHash -ne $pe.Sha256) {
+                throw "Final out/goat.exe hash mismatch after copy"
+            }
+            Get-ChildItem -LiteralPath $stagingDir -Filter 'goat-*.exe' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+            $outUpdated = $true
+            $hashMatch = $true
+            $deliveryExe = $outExe
+            $deliveryNote = 'SYNCED'
+        } catch [System.IO.IOException] {
+            Write-Warning "out/goat.exe is locked by a running process. Keeping verified staged candidate at: $stagedExe"
+            Write-Warning "Run '.\out\goat.exe --quit' then copy '$stagedExe' to '.\out\goat.exe'."
+            $outUpdated = $false
+            $hashMatch = $false
+            $deliveryExe = $stagedExe
+            $deliveryNote = 'PENDING_LOCKED'
+        }
     }
 
     $finishedUtc = (Get-Date).ToUniversalTime().ToString('o')

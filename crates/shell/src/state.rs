@@ -84,11 +84,24 @@ pub enum Menu {
     Snap(isize),
 }
 
+/// Sub-sections inside `Page::Island` so each screen stays short and fast to render/scroll.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IslandSection {
+    #[default]
+    Overview,
+    Display,
+    Behaviour,
+    Popups,
+    Tabs,
+    Features,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     General,
     Look,
     Bar,
+    Island,
     Home,
     Search,
     Alerts,
@@ -100,7 +113,21 @@ pub enum Page {
     About,
 }
 impl Page {
-    pub const ALL: [Page; 12] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::Diagnostics, Page::About];
+    pub const ALL: [Page; 13] = [
+        Page::General,
+        Page::Look,
+        Page::Bar,
+        Page::Island,
+        Page::Home,
+        Page::Search,
+        Page::Alerts,
+        Page::Keys,
+        Page::Ai,
+        Page::Feeds,
+        Page::Privacy,
+        Page::Diagnostics,
+        Page::About,
+    ];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -248,8 +275,12 @@ pub enum Act {
     Set(Change),
     Autostart(bool),
     Claude(Claude),
-    /// Ask for a new version now.
-    IslandSettings,
+    /// Save a single Dynamic Island config key (`table`, `key`, TOML value).
+    IslandSet(&'static str, &'static str, String),
+    /// Toggle a Dynamic Island tab panel on or off.
+    IslandTogglePanel(&'static str),
+    /// Navigate to a sub-page inside `Page::Island`.
+    IslandSection(IslandSection),
     ExitSafeMode,
     PauseClipboard,
     ResumeClipboard,
@@ -507,6 +538,11 @@ pub struct State {
     pub diag_conflict_count: usize,
     pub diag_refusal_count: usize,
     pub pending_close: HashMap<isize, Instant>,
+    pub island_cfg: goat_island::IslandSettingsSnapshot,
+    pub island_section: IslandSection,
+    /// Custom user-dragged top-left position (DIP) of the Settings sheet, if moved.
+    pub settings_pos: Option<(f32, f32)>,
+    pub settings_dragging: bool,
 }
 
 impl State {
@@ -615,6 +651,10 @@ impl State {
             diag_conflict_count: 0,
             diag_refusal_count: 0,
             pending_close: HashMap::new(),
+            island_cfg: goat_island::IslandSettingsSnapshot::default(),
+            island_section: IslandSection::Overview,
+            settings_pos: None,
+            settings_dragging: false,
         }
     }
     pub fn effective_performance_profile(&self) -> PerformanceProfile {

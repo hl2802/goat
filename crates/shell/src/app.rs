@@ -530,6 +530,7 @@ impl App {
         while !self.quit {
             let next = self.settle();
             let mut gpu_lost_notified = false;
+            let mut open_island_settings = false;
             // The compositor sends what was changed from inside `GetMessageW`. Waiting in any
             // other way, however similar, leaves its changes lying around until something else happens.
             unsafe {
@@ -539,10 +540,14 @@ impl App {
                     let ms = next.map_or(60_000, |t| t.saturating_duration_since(Instant::now()).as_millis().min(60_000) as u32 + 1);
                     SetTimer(Some(util::hwnd(self.host)), 1, ms, None);
                     if !GetMessageW(&mut m, None, 0, 0).as_bool() {
-                        self.quit = true;
+                        self.quit();
+                        break;
                     }
                     if m.hwnd == util::hwnd(self.host) && m.message == goat_island::WM_APP_SHELL_GPU_LOST {
                         gpu_lost_notified = true;
+                    }
+                    if m.hwnd == util::hwnd(self.host) && m.message == goat_island::WM_APP_OPEN_ISLAND_SETTINGS {
+                        open_island_settings = true;
                     }
                     // Without this the key that wakes us up types nothing.
                     let _ = TranslateMessage(&m);
@@ -550,23 +555,39 @@ impl App {
                 }
                 while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                     if m.message == WM_QUIT {
-                        self.quit = true;
+                        self.quit();
+                        break;
                     }
                     if m.hwnd == util::hwnd(self.host) && m.message == goat_island::WM_APP_SHELL_GPU_LOST {
                         gpu_lost_notified = true;
+                    }
+                    if m.hwnd == util::hwnd(self.host) && m.message == goat_island::WM_APP_OPEN_ISLAND_SETTINGS {
+                        open_island_settings = true;
                     }
                     let _ = TranslateMessage(&m);
                     DispatchMessageW(&m);
                 }
             }
+            if self.quit {
+                break;
+            }
             if gpu_lost_notified {
                 self.handle_gpu_lost();
+            }
+            if open_island_settings {
+                self.open(What::Settings(Page::Island), None, None);
             }
             if crate::clips::clipboard_sync().revision() != self.last_clip_sync_rev {
                 self.on_clipboard_sync();
             }
             while let Some(e) = win::next() {
                 self.event(e);
+                if self.quit {
+                    break;
+                }
+            }
+            if self.quit {
+                break;
             }
             self.link.awake();
             while let Ok(m) = self.rx.try_recv() {
@@ -2087,6 +2108,9 @@ impl App {
                     self.refresh_legacy_private_status();
                 } else if *page == Page::Diagnostics {
                     self.st.refresh_capabilities();
+                } else if *page == Page::Island {
+                    self.st.island_cfg = goat_island::read_island_settings();
+                    self.st.island_section = IslandSection::Overview;
                 }
             }
             _ => {}
@@ -2584,7 +2608,10 @@ impl App {
     }
 
     pub fn quit(&mut self) {
-        self.quit = true;
+        if !self.quit {
+            crate::guard::notify_quit();
+            self.quit = true;
+        }
     }
 
     fn island_providers(&self) -> goat_island::IslandProviders {
@@ -2868,10 +2895,42 @@ fn step_aside_game(enabled: bool, was_game: bool, covered: bool, front_is_game: 
 pub fn start(run: Run) -> Result<()> {
     unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
     // Animations need it for as long as the thread runs.
-    let _queue =
+    let queue =
         unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
     // For dragging things onto the bar.
     unsafe { windows::Win32::System::Ole::OleInitialize(None)? };
+    let result = run_ui(run);
+    let shutdown = shutdown_queue(&queue);
+    drop(queue);
+    unsafe {
+        windows::Win32::System::Ole::OleUninitialize();
+        RoUninitialize();
+    }
+    result.and(shutdown)
+}
+
+// A current-thread DispatcherQueue needs its message pump even after WM_QUIT.
+fn shutdown_queue(queue: &windows::System::DispatcherQueueController) -> Result<()> {
+    let done = queue.ShutdownQueueAsync()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while done.Status()? == windows_future::AsyncStatus::Started {
+        if Instant::now() >= deadline {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::ERROR_TIMEOUT.to_hresult()));
+        }
+        unsafe {
+            let mut msg = MSG::default();
+            if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            } else {
+                MsgWaitForMultipleObjectsEx(None, 20, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+        }
+    }
+    done.GetResults()
+}
+
+fn run_ui(run: Run) -> Result<()> {
     let mut app = App::new(run)?;
     if !app.run.hands_off {
         let island_dir = util::data_dir().join("Island");
@@ -2892,6 +2951,7 @@ pub fn start(run: Run) -> Result<()> {
     // Only replace Explorer once both the bar and island have initialized.
     app.take_over();
     app.main_loop();
+    win::destroy(app.host);
     Ok(())
 }
 

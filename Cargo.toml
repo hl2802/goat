@@ -15,12 +15,14 @@ goat-core = { path = "crates/core" }
 goat-motion = { path = "crates/motion" }
 goat-compose = { path = "crates/compose" }
 goat-platform = { path = "crates/platform" }
+goat-sync = { path = "crates/sync" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 toml = "0.9"
 windows-numerics = "0.3"
 windows-collections = "0.3"
 windows-core = "=0.62.2"
+windows-future = { version = "=0.3.2", default-features = false }
 
 # Pinned: 0.100+ reorganised the whole Win32 surface. Migrate in one go, not by accident.
 [workspace.dependencies.windows]

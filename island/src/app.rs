@@ -2374,6 +2374,18 @@ impl App {
     }
 
     fn open_settings(&self) {
+        // When embedded inside GOAT shell, route all Settings requests to the single unified GOAT Settings window.
+        if crate::is_goat_island() && self.host_hwnd != 0 {
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(HWND(self.host_hwnd as *mut _)),
+                    crate::WM_APP_OPEN_ISLAND_SETTINGS,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+            return;
+        }
         crate::settings::window::open(&self.dev);
         // For the card of the theme made from it.
         crate::wallpaper::colours::look(false, self.tx.clone());
@@ -2521,7 +2533,12 @@ impl App {
     /// Not at once: destroying the window frees what is running here.
     fn quit(&self) {
         unsafe {
-            let _ = PostMessageW(Some(self.hwnd()), WM_APP_QUIT, WPARAM(0), LPARAM(0));
+            // Let the shell record intent before it tears down the attached island.
+            if self.host_hwnd != 0 {
+                let _ = PostMessageW(Some(HWND(self.host_hwnd as *mut _)), crate::WM_APP_SHELL_QUIT, WPARAM(0), LPARAM(0));
+            } else {
+                let _ = PostMessageW(Some(self.hwnd()), WM_APP_QUIT, WPARAM(0), LPARAM(0));
+            }
         }
     }
 

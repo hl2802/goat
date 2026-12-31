@@ -22,6 +22,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::General => (g::SETTINGS, tr("General")),
         Page::Look => (g::BRUSH, tr("Appearance")),
         Page::Bar => (g::APPS, tr("Bar")),
+        Page::Island => (g::FOCUS, "Dynamic Island"),
         Page::Home => (g::HOME, tr("Home panel")),
         Page::Search => (g::SEARCH, tr("Start and search")),
         Page::Alerts => (g::BELL, tr("Notifications")),
@@ -45,7 +46,7 @@ pub fn draw(ui: &mut Ui, p: Page) {
     ui.text(goat_core::APP, top, 15.0, 600, c.text);
     nav.cut_top(6.0);
     for x in Page::ALL {
-        let r = nav.cut_top(40.0).inset(0.0, 1.5);
+        let r = nav.cut_top(36.0).inset(0.0, 1.5);
         let on = x == p;
         let (gl, name) = page(x);
         if on {
@@ -64,7 +65,16 @@ pub fn draw(ui: &mut Ui, p: Page) {
     let mut a = a.inset(26.0, 16.0);
     let mut head = a.cut_top(42.0);
     ui.icon_button(head.cut_right(34.0).center(32.0, 32.0), g::CLOSE, tr("Close"), Act::Close);
-    ui.text(page(p).1, head, 20.0, 600, c.text);
+    if p == Page::Island && ui.st.island_section != IslandSection::Overview {
+        ui.icon_button(head.cut_left(34.0).center(32.0, 32.0), g::BACK, tr("Back"), Act::IslandSection(IslandSection::Overview));
+        head.cut_left(6.0);
+    }
+    let heading = if p == Page::Island {
+        island_section_title(ui.st.island_section)
+    } else {
+        page(p).1
+    };
+    ui.text(heading, head, 20.0, 600, c.text);
     a.cut_top(8.0);
     // Measure the page by laying it out without painting.
     let h = {
@@ -248,7 +258,6 @@ fn rows(l: &mut List, p: Page) {
     let cfg = &st.cfg;
     match p {
         Page::General => {
-            l.button("Dynamic Island", "goat", tr("Settings"), Act::IslandSettings);
             l.section(tr("Basics"));
             let all = goat_core::i18n::locales();
             let label = goat_core::i18n::find(&cfg.general.language).map_or(tr("Auto"), |l| l.name());
@@ -359,6 +368,149 @@ fn rows(l: &mut List, p: Page) {
             for id in &cfg.bar.hidden_apps {
                 let k = id.clone();
                 l.button(&st.app_name(id), tr("Hidden from the bar"), tr("Show again"), Act::Set(Rc::new(move |c| c.bar.hidden_apps.retain(|x| *x != k))));
+            }
+        }
+        Page::Island => {
+            let ic = &st.island_cfg;
+            let bool_act = |t: &'static str, k: &'static str, cur: bool| Act::IslandSet(t, k, if cur { "false" } else { "true" }.into());
+            let str_opt = |t: &'static str, k: &'static str, val: &str, label: &str, cur: &str| {
+                (label.to_string(), cur == val, Act::IslandSet(t, k, format!("\"{val}\"")))
+            };
+
+            match st.island_section {
+                IslandSection::Overview => {
+                    l.section("Choose a category");
+                    let popups_on = [
+                        ic.popup_volume,
+                        ic.popup_mic,
+                        ic.popup_caps_lock,
+                        ic.popup_brightness,
+                        ic.popup_bluetooth,
+                        ic.popup_bluetooth_gone,
+                        ic.popup_wifi,
+                        ic.popup_notifications,
+                    ]
+                    .into_iter()
+                    .filter(|&v| v)
+                    .count();
+                    let tabs_sub = format!("{} / {} active", ic.panels.len(), goat_island::ISLAND_PANELS.len());
+                    let popups_sub = format!("{popups_on} / 8 enabled");
+                    l.button("Display & position", "Screen, shape, fullscreen & maximised windows", tr("Open"), Act::IslandSection(IslandSection::Display));
+                    l.button("Behaviour & appearance", "Open trigger, shortcut, idle clock & glass style", tr("Open"), Act::IslandSection(IslandSection::Behaviour));
+                    l.button("Popups", &popups_sub, tr("Open"), Act::IslandSection(IslandSection::Popups));
+                    l.button("Tabs", &tabs_sub, tr("Open"), Act::IslandSection(IslandSection::Tabs));
+                    l.button("Music, Calendar & Data", "Lyrics, event notes, notifications & data folder", tr("Open"), Act::IslandSection(IslandSection::Features));
+                }
+                IslandSection::Display => {
+                    l.choose(
+                        "Screen",
+                        "Which monitor shows the island",
+                        &[
+                            str_opt("general", "follow", "follow", "Follow mouse", &ic.follow),
+                            str_opt("general", "follow", "primary", "Main screen", &ic.follow),
+                            str_opt("general", "follow", "other", "Other screen", &ic.follow),
+                        ],
+                    );
+                    l.choose(
+                        "Shape",
+                        "Hanging joins the top edge like a laptop notch",
+                        &[
+                            ("Hanging".into(), ic.shape_hanging, Act::IslandSet("island", "shape", "\"hanging\"".into())),
+                            ("Floating".into(), !ic.shape_hanging, Act::IslandSet("island", "shape", "\"floating\"".into())),
+                        ],
+                    );
+                    l.switch("Hide in fullscreen", "Games and videos get the whole screen", ic.hide_in_fullscreen, bool_act("island", "hide_in_fullscreen", ic.hide_in_fullscreen));
+                    l.switch(
+                        "Always show clock in fullscreen",
+                        "Keeps the clock pill visible even when a fullscreen app is open",
+                        ic.fullscreen_clock,
+                        bool_act("island", "fullscreen_clock", ic.fullscreen_clock),
+                    );
+                    l.choose(
+                        "Over maximised windows",
+                        "Shrink to a thin line so it never covers tabs",
+                        &[
+                            ("Thin line".into(), ic.dodge_slim, Act::IslandSet("island", "dodge", "\"slim\"".into())),
+                            ("Keep pill".into(), !ic.dodge_slim, Act::IslandSet("island", "dodge", "\"off\"".into())),
+                        ],
+                    );
+                    l.switch("Keep room for the island", "Maximised and snapped windows stop below it", ic.reserve, bool_act("island", "reserve", ic.reserve));
+                }
+                IslandSection::Behaviour => {
+                    l.choose(
+                        "Open island",
+                        "Point at the closed island, or click it",
+                        &[
+                            ("Hover".into(), !ic.open_on_click, Act::IslandSet("island", "open_on", "\"hover\"".into())),
+                            ("Click".into(), ic.open_on_click, Act::IslandSet("island", "open_on", "\"click\"".into())),
+                        ],
+                    );
+                    l.choose(
+                        "Open island key",
+                        "Opens or closes the island from any app",
+                        &[
+                            str_opt("island", "key", "alt+`", "Alt+`", &ic.island_key),
+                            str_opt("island", "key", "ctrl+shift+space", "Ctrl+Shift+Space", &ic.island_key),
+                            str_opt("island", "key", "off", "Off", &ic.island_key),
+                        ],
+                    );
+                    l.choose(
+                        "When nothing is playing",
+                        "What the closed island shows",
+                        &[
+                            str_opt("island", "idle", "clock", "Clock", &ic.idle),
+                            str_opt("island", "idle", "line", "Thin line", &ic.idle),
+                            str_opt("island", "idle", "pill", "Empty pill", &ic.idle),
+                            str_opt("island", "idle", "hidden", "Hidden", &ic.idle),
+                        ],
+                    );
+                    l.choose(
+                        "Date on the island's clock",
+                        "Shown beside the time",
+                        &[
+                            str_opt("island", "clock_date", "none", "Off", &ic.clock_date),
+                            str_opt("island", "clock_date", "weekday", "Weekday", &ic.clock_date),
+                            str_opt("island", "clock_date", "day", "Day", &ic.clock_date),
+                            str_opt("island", "clock_date", "short", "Windows", &ic.clock_date),
+                        ],
+                    );
+                    l.switch("Solid when closed", "Windows behind don't show through", ic.solid, bool_act("island", "solid", ic.solid));
+                    l.switch("Windows accent colour", "Follows Windows accent when it changes", ic.windows_accent, bool_act("general", "windows_accent", ic.windows_accent));
+                }
+                IslandSection::Popups => {
+                    l.switch("Volume", "", ic.popup_volume, bool_act("popups", "volume", ic.popup_volume));
+                    l.switch("Microphone mute", "", ic.popup_mic, bool_act("popups", "mic", ic.popup_mic));
+                    l.switch("Caps Lock", "", ic.popup_caps_lock, bool_act("popups", "caps_lock", ic.popup_caps_lock));
+                    l.switch("Brightness", "", ic.popup_brightness, bool_act("popups", "brightness", ic.popup_brightness));
+                    l.switch("Bluetooth devices", "", ic.popup_bluetooth, bool_act("popups", "bluetooth", ic.popup_bluetooth));
+                    l.switch("Bluetooth disconnecting", "", ic.popup_bluetooth_gone, bool_act("popups", "bluetooth_gone", ic.popup_bluetooth_gone));
+                    l.switch("Wi-Fi", "When a network connects or disconnects", ic.popup_wifi, bool_act("popups", "wifi", ic.popup_wifi));
+                    l.switch("Notifications", "New notifications drop down from the island", ic.popup_notifications, bool_act("popups", "notifications", ic.popup_notifications));
+                }
+                IslandSection::Tabs => {
+                    for &(id, label) in goat_island::ISLAND_PANELS {
+                        let on = ic.panels.iter().any(|p| p == id);
+                        l.switch(label, "", on, Act::IslandTogglePanel(id));
+                    }
+                }
+                IslandSection::Features => {
+                    l.section("Music");
+                    l.switch("Thin line while music plays", "Hover to see the music", ic.music_line, bool_act("island", "music_line", ic.music_line));
+                    l.switch("Song title on the closed island", "Title and artist beside the cover", ic.music_title, bool_act("island", "music_title", ic.music_title));
+                    l.switch("Synced lyrics", "Fetched from LRCLIB using song title and artist", ic.music_lyrics, bool_act("music", "lyrics", ic.music_lyrics));
+                    l.switch("Lyrics on closed island", "Show the current line while playing", ic.music_closed_lyrics, bool_act("music", "closed_lyrics", ic.music_closed_lyrics));
+                    l.switch("Pin lyrics over maximised windows", "Keep lyrics visible instead of shrinking", ic.music_pin_closed_lyrics, bool_act("music", "pin_closed_lyrics", ic.music_pin_closed_lyrics));
+                    l.switch("Island in the music's colour", "While something plays", ic.music_tint, bool_act("music", "tint", ic.music_tint));
+                    l.switch("Clock while music plays", "On the closed island", ic.music_clock, bool_act("music", "clock", ic.music_clock));
+                    l.switch("Only icons on music buttons", "App icons without names", ic.music_icons_only, bool_act("music", "icons_only", ic.music_icons_only));
+                    l.section("Calendar, Clipboard & Notifications");
+                    l.switch("A note before calendar events", "10 minutes before each event starts", ic.calendar_notes, bool_act("calendar", "notes", ic.calendar_notes));
+                    l.switch("Paste on click (Island clipboard)", "Clicking an item pastes it into the active app", ic.clipboard_paste_on_click, bool_act("clipboard", "paste_on_click", ic.clipboard_paste_on_click));
+                    l.switch("Show notifications in island", "Mirror Windows notifications in the island", ic.notif_enabled, bool_act("notifications", "enabled", ic.notif_enabled));
+                    l.switch("Pop up when Windows banners are off", "Show only on the island", ic.notif_without_banners, bool_act("notifications", "without_banners", ic.notif_without_banners));
+                    l.section("Data");
+                    l.button("Island data folder", "Island config, notes, tasks and backups", tr("Open folder"), Act::Url(goat_island::island_data_dir().to_string_lossy().into_owned()));
+                }
             }
         }
         Page::Home => {
@@ -732,6 +884,17 @@ fn accent(l: &mut List) {
     }
 }
 
+fn island_section_title(s: IslandSection) -> &'static str {
+    match s {
+        IslandSection::Overview => "Dynamic Island",
+        IslandSection::Display => "Display & position",
+        IslandSection::Behaviour => "Behaviour & appearance",
+        IslandSection::Popups => "Popups",
+        IslandSection::Tabs => "Tabs",
+        IslandSection::Features => "Music, Calendar & Data",
+    }
+}
+
 fn short_url(u: &str) -> String {
     let host = u.split("//").nth(1).unwrap_or(u).split('/').next().unwrap_or(u);
     format!("{host}/…")
@@ -748,10 +911,10 @@ mod tests {
             let mut st = State::new(Default::default(), look);
             st.refresh_capabilities();
             let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
-            let render_page = |p: Page| -> Out {
+            let render_page = |st: &State, p: Page| -> Out {
                 let mut out = Out::default();
                 gfx.offscreen(900, 1200, 1.0, |painter| {
-                    let mut ui = Ui::with_tokens(painter, &st, ctx, st.design_tokens(1.0));
+                    let mut ui = Ui::with_tokens(painter, st, ctx, st.design_tokens(1.0));
                     draw(&mut ui, p);
                     body(&mut ui, p);
                     out = ui.out;
@@ -760,12 +923,29 @@ mod tests {
                 out
             };
 
-            let gen = render_page(Page::General);
+            let gen = render_page(&st, Page::General);
             assert!(gen.spots.iter().any(|s| s.label == "Eco" && s.detail == "Performance profile"));
             assert!(gen.spots.iter().any(|s| s.label == "Presentation" && s.detail == "Performance profile"));
             assert!(gen.spots.iter().any(|s| s.label == "Adapt automatically"));
+            assert!(gen.spots.iter().any(|s| matches!(s.act, Act::Open(What::Settings(Page::Island)))));
 
-            let priv_out = render_page(Page::Privacy);
+            let isl = render_page(&st, Page::Island);
+            assert!(isl.spots.iter().any(|s| matches!(s.act, Act::IslandSection(IslandSection::Display))));
+            assert!(isl.spots.iter().any(|s| matches!(s.act, Act::IslandSection(IslandSection::Tabs))));
+
+            st.island_section = IslandSection::Display;
+            let isl_display = render_page(&st, Page::Island);
+            assert!(isl_display.spots.iter().any(|s| matches!(s.act, Act::IslandSection(IslandSection::Overview))));
+            assert!(isl_display.spots.iter().any(|s| matches!(s.act, Act::IslandSet("general", "follow", _))));
+            assert!(isl_display.spots.iter().any(|s| matches!(s.act, Act::IslandSet("island", "shape", _))));
+
+            st.island_section = IslandSection::Tabs;
+            let isl_tabs = render_page(&st, Page::Island);
+            assert!(isl_tabs.spots.iter().any(|s| matches!(s.act, Act::IslandTogglePanel("music"))));
+            assert!(isl_tabs.spots.iter().any(|s| matches!(s.act, Act::IslandTogglePanel("controls"))));
+            st.island_section = IslandSection::Overview;
+
+            let priv_out = render_page(&st, Page::Privacy);
             assert!(priv_out.spots.iter().any(|s| s.label == "Remember what I copy"));
             assert!(priv_out.spots.iter().any(|s| matches!(s.act, Act::PauseClipboard)));
             assert!(priv_out.spots.iter().any(|s| matches!(s.act, Act::ArmPurgeLegacyClipboard(true))));
@@ -773,7 +953,7 @@ mod tests {
             assert!(priv_out.spots.iter().any(|s| matches!(s.act, Act::ArmClearScreenTime(true))));
             assert!(priv_out.spots.iter().any(|s| matches!(s.act, Act::ArmClearCache(true))));
 
-            let diag = render_page(Page::Diagnostics);
+            let diag = render_page(&st, Page::Diagnostics);
             assert!(diag.spots.iter().any(|s| matches!(s.act, Act::CopyDiagnostics)));
             assert!(diag.spots.iter().any(|s| s.role == Role::Diagnostic && s.label == "Runtime mode"));
             assert!(diag.spots.iter().any(|s| s.role == Role::Badge));

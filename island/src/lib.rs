@@ -87,6 +87,156 @@ pub const WM_APP_SHELL_GPU_LOST: u32 = WM_APP + 20;
 pub(crate) const WM_APP_GPU_GENERATION: u32 = WM_APP + 21;
 pub(crate) const WM_APP_PURGE_LEGACY_CLIP: u32 = WM_APP + 22;
 pub(crate) const WM_APP_SESSION_LOCK: u32 = WM_APP + 23;
+pub const WM_APP_OPEN_ISLAND_SETTINGS: u32 = WM_APP + 24;
+pub const WM_APP_SHELL_QUIT: u32 = WM_APP + 25;
+
+/// All 15 Dynamic Island panel IDs and their default English labels.
+pub const ISLAND_PANELS: &[(&str, &str)] = &[
+    ("music", "Music"),
+    ("search", "Search"),
+    ("ai", "AI"),
+    ("calendar", "Calendar"),
+    ("todo", "Todo"),
+    ("notes", "Notes"),
+    ("widgets", "Widgets"),
+    ("wallpapers", "Wallpapers"),
+    ("tools", "Tools"),
+    ("shelf", "Shelf"),
+    ("taskmgr", "Task Manager"),
+    ("screentime", "Screen Time"),
+    ("clipboard", "Clipboard"),
+    ("notifications", "Notifications"),
+    ("controls", "Controls"),
+];
+
+/// Snapshot of Dynamic Island settings exposed to the unified GOAT Settings window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IslandSettingsSnapshot {
+    pub follow: String,
+    pub hide_in_fullscreen: bool,
+    pub fullscreen_clock: bool,
+    pub dodge_slim: bool,
+    pub reserve: bool,
+    pub idle: String,
+    pub clock_date: String,
+    pub music_line: bool,
+    pub music_title: bool,
+    pub theme: String,
+    pub windows_accent: bool,
+    pub solid: bool,
+    pub shape_hanging: bool,
+    pub open_on_click: bool,
+    pub island_key: String,
+    pub popup_volume: bool,
+    pub popup_mic: bool,
+    pub popup_caps_lock: bool,
+    pub popup_brightness: bool,
+    pub popup_bluetooth: bool,
+    pub popup_bluetooth_gone: bool,
+    pub popup_wifi: bool,
+    pub popup_notifications: bool,
+    pub panels: Vec<String>,
+    pub music_lyrics: bool,
+    pub music_closed_lyrics: bool,
+    pub music_pin_closed_lyrics: bool,
+    pub music_tint: bool,
+    pub music_clock: bool,
+    pub music_icons_only: bool,
+    pub calendar_notes: bool,
+    pub clipboard_paste_on_click: bool,
+    pub notif_enabled: bool,
+    pub notif_without_banners: bool,
+}
+
+fn snapshot_from_config(c: &config::Config) -> IslandSettingsSnapshot {
+    use config::{ClockDate, Dodge, FollowMode, Idle, OpenOn, Shape};
+    let island_key = if c.island.key.is("alt+`") {
+        "alt+`"
+    } else if c.island.key.is("ctrl+shift+space") {
+        "ctrl+shift+space"
+    } else if c.island.key.is("off") {
+        "off"
+    } else {
+        ""
+    };
+    IslandSettingsSnapshot {
+        follow: match c.general.follow {
+            FollowMode::Primary => "primary",
+            FollowMode::Other => "other",
+            _ => "follow",
+        }
+        .into(),
+        hide_in_fullscreen: c.island.hide_in_fullscreen,
+        fullscreen_clock: c.island.fullscreen_clock,
+        dodge_slim: c.island.dodge == Dodge::Slim,
+        reserve: c.island.reserve,
+        idle: match c.island.idle {
+            Idle::Clock => "clock",
+            Idle::Line => "line",
+            Idle::Pill => "pill",
+            Idle::Hidden => "hidden",
+        }
+        .into(),
+        clock_date: match c.island.clock_date {
+            ClockDate::None => "none",
+            ClockDate::Weekday => "weekday",
+            ClockDate::Day => "day",
+            ClockDate::Short => "short",
+            ClockDate::Iso => "iso",
+        }
+        .into(),
+        music_line: c.island.music_line,
+        music_title: c.island.music_title,
+        theme: c.theme.clone(),
+        windows_accent: c.general.windows_accent,
+        solid: c.island.solid,
+        shape_hanging: c.island.shape == Shape::Hanging,
+        open_on_click: c.island.open_on == OpenOn::Click,
+        island_key: island_key.into(),
+        popup_volume: c.popups.volume,
+        popup_mic: c.popups.mic,
+        popup_caps_lock: c.popups.caps_lock,
+        popup_brightness: c.popups.brightness,
+        popup_bluetooth: c.popups.bluetooth,
+        popup_bluetooth_gone: c.popups.bluetooth_gone,
+        popup_wifi: c.popups.wifi,
+        popup_notifications: c.popups.notifications,
+        panels: c.panels.clone(),
+        music_lyrics: c.music.lyrics,
+        music_closed_lyrics: c.music.closed_lyrics,
+        music_pin_closed_lyrics: c.music.pin_closed_lyrics,
+        music_tint: c.music.tint,
+        music_clock: c.music.clock,
+        music_icons_only: c.music.icons_only,
+        calendar_notes: c.calendar.notes,
+        clipboard_paste_on_click: c.clipboard.paste_on_click,
+        notif_enabled: c.notifications.enabled,
+        notif_without_banners: c.notifications.without_banners,
+    }
+}
+
+pub fn read_island_settings() -> IslandSettingsSnapshot {
+    let (cfg, _, _) = app::load_startup_config();
+    snapshot_from_config(&cfg)
+}
+
+pub fn save_island_setting(table: &str, key: &str, toml_value: &str) -> std::result::Result<IslandSettingsSnapshot, String> {
+    let cfg = settings::edit::save_key(table, key, toml_value).map_err(|e| e.to_string())?;
+    Ok(snapshot_from_config(&cfg))
+}
+
+pub fn toggle_island_panel(panel: &str) -> std::result::Result<IslandSettingsSnapshot, String> {
+    let (cur, _, _) = app::load_startup_config();
+    let on = !cur.panels.iter().any(|p| p == panel);
+    let next = settings::model::toggle_panel(&cur.panels, panel, on);
+    let val = settings::edit::toml_array(&next);
+    let cfg = settings::edit::save_key("", "panels", &val).map_err(|e| e.to_string())?;
+    Ok(snapshot_from_config(&cfg))
+}
+
+pub fn island_data_dir() -> PathBuf {
+    config::data_dir()
+}
 
 pub(crate) type PendingDeviceSlot = Arc<Mutex<Option<(shell_windows::Win32::Graphics::Direct3D11::ID3D11Device, u64)>>>;
 pub(crate) type PurgeResultSlot = Arc<Mutex<Option<std::result::Result<LegacyPrivateReport, String>>>>;

@@ -151,6 +151,7 @@ pub fn key(st: &State, w: &What) -> Key {
         What::Start => (format!("start{}", st.draft(Field::Search).is_empty()), String::new()),
         What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
         What::Switcher => (format!("switcher{:?}{}", st.switcher_mode, st.draft(Field::Filter).is_empty()), String::new()),
+        What::Settings(Page::Island) => ("settings".into(), format!("Island:{:?}", st.island_section)),
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
         w => (format!("{w:?}"), String::new()),
     };

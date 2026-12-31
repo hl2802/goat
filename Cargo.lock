@@ -131,6 +131,7 @@ dependencies = [
  "serde_json",
  "windows 0.62.2",
  "windows-core 0.62.2",
+ "windows-future 0.3.2",
  "windows-numerics 0.3.1",
  "winresource",
 ]
@@ -151,6 +152,7 @@ name = "goat-core"
 version = "0.6.0"
 dependencies = [
  "goat-shapes",
+ "goat-sync",
  "serde",
  "serde_json",
  "toml 0.9.12+spec-1.1.0",
@@ -162,6 +164,7 @@ version = "1.4.1"
 dependencies = [
  "chrono",
  "chrono-tz",
+ "goat-sync",
  "rrule",
  "serde",
  "serde_json",
@@ -191,6 +194,10 @@ version = "0.6.0"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "goat-sync"
+version = "0.6.0"
 
 [[package]]
 name = "hashbrown"

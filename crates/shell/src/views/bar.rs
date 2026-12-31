@@ -316,6 +316,9 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 f.gap(7.0);
                 f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.5, 600, c.text);
             });
+            chunk(f, tr("Settings"), String::new(), Act::Toggle(What::Settings(Page::General)), &mut |f| {
+                f.icon(g::SETTINGS, 15.0, c.text);
+            });
             f.gap(6.0);
             return;
         }
