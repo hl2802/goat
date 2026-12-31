@@ -73,3 +73,13 @@ Thank you for your time.
 - [ ] Finalize application answers with supporting evidence; submit only when truthful and authorized.
 
 No submission, signing, purchase, merge or publication of software is requested or performed by this PR.
+
+## Verified evidence (2026-12-31)
+
+SignPath Foundation application submitted by the maintainer on 2026-12-31 via https://signpath.org/apply.html (no response yet; not accepted). Release [v0.6.0](https://github.com/hl2802/goat/releases/tag/v0.6.0) is an unsigned pre-release built by GitHub Actions run 52883672737 from commit 1d732fb; its SHA-256 matches SHA256SUMS.txt.
+
+| Item | Result (checked via GitHub API) |
+| --- | --- |
+| Island upstream | https://github.com/Rover1218/PixelPerch (MIT, not a fork). Commit d593700863bc7b14939ebeab5210da4be3ade865 exists (2026-12-28, merge of PR #434). Upstream publishes releases (latest v1.4.2). |
+| Taskbar upstream | **Unresolved.** Commit f8599a83c7216d11eca02cb884f4af203839281f appears in several unrelated GPL-3.0 repositories (for example MajinBarx/leiste), none marked as a fork of another. The maintainer must state the canonical source. |
+| Upstream signed binaries | Not checked. |
