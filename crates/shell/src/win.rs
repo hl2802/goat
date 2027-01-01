@@ -399,6 +399,16 @@ pub fn destroy(h: isize) {
         let _ = DestroyWindow(hwnd(h));
     }
 }
+/// Unregisters host notifications before destroying the hidden host window.
+pub fn destroy_host(h: isize) {
+    unsafe {
+        let w = hwnd(h);
+        let _ = windows::Win32::System::DataExchange::RemoveClipboardFormatListener(w);
+        let _ = WTSUnRegisterSessionNotification(w);
+        let _ = DeregisterShellHookWindow(w);
+        let _ = DestroyWindow(w);
+    }
+}
 /// Make the thread that owns a window look at the list of events.
 pub fn nudge(h: isize) {
     unsafe {

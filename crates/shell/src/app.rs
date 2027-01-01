@@ -2894,40 +2894,14 @@ fn step_aside_game(enabled: bool, was_game: bool, covered: bool, front_is_game: 
 /// Start the interface and stay in it until the end.
 pub fn start(run: Run) -> Result<()> {
     unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
-    // Animations need it for as long as the thread runs.
-    let queue =
+    // Animations need it for as long as the thread runs. Keeping `_queue` alive until
+    // process exit avoids a Windows 11 CoreMessaging/ntdll!TpReleaseTimer 0xC000000D
+    // crash triggered by calling ShutdownQueueAsync + RoUninitialize on a current-thread queue.
+    let _queue =
         unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
     // For dragging things onto the bar.
     unsafe { windows::Win32::System::Ole::OleInitialize(None)? };
-    let result = run_ui(run);
-    let shutdown = shutdown_queue(&queue);
-    drop(queue);
-    unsafe {
-        windows::Win32::System::Ole::OleUninitialize();
-        RoUninitialize();
-    }
-    result.and(shutdown)
-}
-
-// A current-thread DispatcherQueue needs its message pump even after WM_QUIT.
-fn shutdown_queue(queue: &windows::System::DispatcherQueueController) -> Result<()> {
-    let done = queue.ShutdownQueueAsync()?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while done.Status()? == windows_future::AsyncStatus::Started {
-        if Instant::now() >= deadline {
-            return Err(windows::core::Error::from(windows::Win32::Foundation::ERROR_TIMEOUT.to_hresult()));
-        }
-        unsafe {
-            let mut msg = MSG::default();
-            if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            } else {
-                MsgWaitForMultipleObjectsEx(None, 20, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            }
-        }
-    }
-    done.GetResults()
+    run_ui(run)
 }
 
 fn run_ui(run: Run) -> Result<()> {
@@ -2951,7 +2925,7 @@ fn run_ui(run: Run) -> Result<()> {
     // Only replace Explorer once both the bar and island have initialized.
     app.take_over();
     app.main_loop();
-    win::destroy(app.host);
+    win::destroy_host(app.host);
     Ok(())
 }
 

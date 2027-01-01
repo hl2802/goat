@@ -102,7 +102,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(app));
             }
-            PostQuitMessage(0);
+            if !crate::is_goat_island() {
+                PostQuitMessage(0);
+            }
             return LRESULT(0);
         }
         if msg == WM_MOUSEACTIVATE {
